@@ -66,9 +66,9 @@ def analyze_video(video_file):
         # 3. プロンプトと画像リストを一緒に結合
         contents = [prompt] + frames
         
-        # 4. Gemini 2.0 Flashモデルへ送信して結果を取得
+        # 4. 最新の Gemini 3.8 Flash モデルへ送信して結果を取得
         response = client.models.generate_content(
-            model='gemini-2.0-flash', 
+            model='gemini-3.8-flash', 
             contents=contents
         )
         
@@ -90,6 +90,6 @@ with gr.Blocks() as demo:
     submit_btn.click(fn=analyze_video, inputs=video_input, outputs=result_output)
 
 if __name__ == "__main__":
-    # Render環境用のポート設定 (これがないとTimeoutエラーになります)
+    # Render環境用のポート設定
     port = int(os.environ.get("PORT", 7860))
     demo.queue(max_size=3).launch(server_name="0.0.0.0", server_port=port)

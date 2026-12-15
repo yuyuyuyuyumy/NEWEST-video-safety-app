@@ -1,14 +1,11 @@
 import os
 import cv2
 import gradio as gr
-import google.generativeai as genai
+from google import genai
 from PIL import Image
 
-# 1. Gemini APIの設定 (Renderの環境変数 GEMINI_API_KEY を読み込む)
-genai.configure(api_key=os.environ.get("GEMINI_API_KEY"))
-
-# 軽量で高速、かつ画像認識に優れた Flash モデルを使用
-model = genai.GenerativeModel('gemini-1.5-flash')
+# 1. Gemini APIクライアントの初期化 (Renderの環境変数 GEMINI_API_KEY を自動で読み込みます)
+client = genai.Client()
 
 def extract_frames(video_path, num_frames=4):
     """動画から指定枚数のフレームを均等に切り出し、Pillow画像として返す"""
@@ -28,7 +25,7 @@ def extract_frames(video_path, num_frames=4):
             # BGRからRGBに変換し、Pillow形式にする
             frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             pil_img = Image.fromarray(frame_rgb)
-            # 処理を軽くするためリサイズ（Gemini側でも自動処理されますが念のため）
+            # 処理を軽くするためリサイズ
             pil_img.thumbnail((512, 512))
             frames.append(pil_img)
             
@@ -45,19 +42,35 @@ def analyze_video(video_file):
         if not frames:
             return "動画から画像を抽出できませんでした。"
 
-        # 2. Geminiへの指示（プロンプト）
+        # 2. AIへの指示（プロンプト）
         prompt = """
         あなたはAIによる動画生成・編集を見破る専門家です。
         提供された動画の複数のフレーム（画像）を順番に分析し、AIによって生成または編集された痕跡がないか、
         以下の12観点でチェックして日本語で詳しく出力してください。
         
         【12のチェック観点】
-        （※ご自身で設定していた12観点のテキストをここに貼り付けてください）
+        1. 物理法則の整合性（重力や慣性の不自然さ）
+        2. 影と光源の一貫性
+        3. 画面のちらつき・アーティファクト
+        4. 顔や手足の形状の崩れ・変形
+        5. 背景のテクスチャや文字の不自然さ
+        6. 動線の滑らかさと時系列の連続性
+        7. エッジや境界線の不自然な処理
+        8. ノイズの入り方の偏り
+        9. 色合いやホワイトバランスの急激な変化
+        10. 物理的なパース（遠近法）の歪み
+        11. 人物や物体の透明化・すり抜け
+        12. 全体的な合成感・違和感の有無
         """
         
-        # 3. プロンプトと画像リストを一緒にGeminiへ送信
+        # 3. プロンプトと画像リストを一緒に結合
         contents = [prompt] + frames
-        response = model.generate_content(contents)
+        
+        # 4. Gemini 2.0 Flashモデルへ送信して結果を取得
+        response = client.models.generate_content(
+            model='gemini-2.0-flash', 
+            contents=contents
+        )
         
         return response.text
         
@@ -66,7 +79,7 @@ def analyze_video(video_file):
 
 # GradioのUI設定
 with gr.Blocks() as demo:
-    gr.Markdown("## AI動画チェッカー (完全無料 Gemini 1.5 Flash版)")
+    gr.Markdown("## AI動画チェッカー (完全無料 Gemini版)")
     with gr.Row():
         with gr.Column():
             video_input = gr.Video(label="判定したい動画をアップロード")

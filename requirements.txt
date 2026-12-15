@@ -1,0 +1,6 @@
+anthropic
+gradio
+yt-dlp
+opencv-python
+numpy
+Pillow

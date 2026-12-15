@@ -9,10 +9,7 @@ from PIL import Image
 client = genai.Client()
 
 def extract_frames(video_path, num_frames=3):
-    """
-    正確性を保ちつつ速度を上げるため、フレーム数を3枚に絞り、
-    解像度を少し下げて軽量化する
-    """
+    """動画からフレームを効率的に3枚抽出して軽量化"""
     cap = cv2.VideoCapture(video_path)
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     frames = []
@@ -28,8 +25,8 @@ def extract_frames(video_path, num_frames=3):
         if ret:
             frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             pil_img = Image.fromarray(frame_rgb)
-            # 【高速化】解像度を少し下げてデータ量を削減（画質はAI判定に影響しない範囲で軽くする）
-            pil_img.thumbnail((384, 384))
+            # 画像サイズをさらに小さくして通信量を削減
+            pil_img.thumbnail((320, 320))
             frames.append(pil_img)
             
     cap.release()
@@ -40,14 +37,13 @@ def analyze_video(video_file):
         return "動画がアップロードされていません。"
         
     try:
-        # フレーム数を4枚から3枚にすることで、データ量を減らして高速化
         frames = extract_frames(video_file, num_frames=3)
         if not frames:
             return "動画から画像を抽出できませんでした。"
 
         prompt = """
         あなたはAIによる動画生成・編集を見破る専門家です。
-        提供された動画のフレーム画像を分析し、AI生成・編集の痕跡がないか、以下の主要な観点で簡潔かつ正確にチェックして日本語で出力してください。
+        提供された動画のフレーム画像を分析し、AI生成・編集の痕跡がないか、以下の主要な観点で簡潔にチェックして日本語で出力してください。
         
         【チェック観点】
         1. 物理法則・重力の整合性
@@ -59,8 +55,8 @@ def analyze_video(video_file):
         
         contents = [prompt] + frames
         
-        # 503エラー対策のリトライ付きAPI呼び出し
-        max_retries = 3
+        # 混雑時のリトライ回数と待機時間を短縮（スピーディーに再挑戦）
+        max_retries = 2
         for attempt in range(max_retries):
             try:
                 response = client.models.generate_content(
@@ -70,7 +66,7 @@ def analyze_video(video_file):
                 return response.text
             except Exception as api_err:
                 if "503" in str(api_err) and attempt < max_retries - 1:
-                    time.sleep(2)
+                    time.sleep(1) # 待機時間を1秒に短縮
                     continue
                 else:
                     raise api_err
@@ -80,7 +76,7 @@ def analyze_video(video_file):
 
 # GradioのUI設定
 with gr.Blocks() as demo:
-    gr.Markdown("## AI動画チェッカー (高速・軽量版)")
+    gr.Markdown("## AI動画チェッカー (超軽量・高速版)")
     with gr.Row():
         with gr.Column():
             video_input = gr.Video(label="判定したい動画をアップロード")

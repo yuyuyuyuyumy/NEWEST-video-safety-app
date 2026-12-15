@@ -1,67 +1,108 @@
 import os
 import time
+import tempfile
 import cv2
 import gradio as gr
+import yt_dlp
 from google import genai
 from PIL import Image
 
 # 1. Gemini APIクライアントの初期化
 client = genai.Client()
 
+def download_video_from_url(url, temp_dir):
+    """X / TikTok / YouTube のURLから動画を軽量MP4で一時保存する"""
+    ydl_opts = {
+        'format': 'best[ext=mp4][height<=720]/best[ext=mp4]/best',
+        'outtmpl': os.path.join(temp_dir, 'video.%(ext)s'),
+        'noplaylist': True,
+        'quiet': True,
+        'no_warnings': True,
+    }
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(url, download=True)
+        filepath = ydl.prepare_filename(info)
+        if os.path.exists(filepath):
+            return filepath
+        files = os.listdir(temp_dir)
+        if files:
+            return os.path.join(temp_dir, files[0])
+    return None
+
 def extract_frames(video_path):
+    """表情・口・背景の動きを比較する近接2枚(25%, 30%)と後半(70%)の計3枚を抽出"""
     cap = cv2.VideoCapture(video_path)
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     frames = []
     
-    if total_frames == 0:
-        return frames
-        
-    # 連続する動きの破綻（25%と30%）と、後半の変化（70%）を見るため3枚抽出
-    ratios = [0.25, 0.30, 0.70]
-    for r in ratios:
-        target_frame = int(total_frames * r)
-        cap.set(cv2.CAP_PROP_POS_FRAMES, target_frame)
-        ret, frame = cap.read()
-        if ret:
-            frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            pil_img = Image.fromarray(frame_rgb)
-            # AI特有の微細な崩れを判別できる最低限の解像度（512x512）に設定
-            pil_img.thumbnail((512, 512))
-            frames.append(pil_img)
+    if total_frames > 0:
+        ratios = [0.25, 0.30, 0.70]
+        for r in ratios:
+            target_frame = int(total_frames * r)
+            cap.set(cv2.CAP_PROP_POS_FRAMES, target_frame)
+            ret, frame = cap.read()
+            if ret:
+                frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                pil_img = Image.fromarray(frame_rgb)
+                pil_img.thumbnail((512, 512))
+                frames.append(pil_img)
+    else:
+        # SNS動画などで総フレーム数が取得できない場合のフォールバック
+        count = 0
+        while len(frames) < 3 and count < 90:
+            ret, frame = cap.read()
+            if not ret:
+                break
+            if count in (10, 15, 45):
+                frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                pil_img = Image.fromarray(frame_rgb)
+                pil_img.thumbnail((512, 512))
+                frames.append(pil_img)
+            count += 1
             
     cap.release()
     return frames
 
-def analyze_video(video_file):
-    if not video_file:
-        return "動画がアップロードされていません。"
+def analyze_video(video_file, video_url):
+    video_url = (video_url or "").strip()
+    if not video_file and not video_url:
+        return "動画をアップロードするか、URLを入力してください。"
         
     try:
-        frames = extract_frames(video_file)
+        frames = []
+        if video_url:
+            with tempfile.TemporaryDirectory() as temp_dir:
+                downloaded_path = download_video_from_url(video_url, temp_dir)
+                if not downloaded_path:
+                    return "URLから動画を取得できませんでした。"
+                frames = extract_frames(downloaded_path)
+        else:
+            frames = extract_frames(video_file)
+
         if not frames:
             return "動画から画像を抽出できませんでした。"
 
         prompt = """
-        あなたはAI動画鑑識の専門家です。提供された3枚のフレーム画像（1枚目と2枚目は連続した時間帯、3枚目は後半）を厳密に比較・分析し、生成AIやディープフェイク特有の破綻が少しでも見られる項目を「あり」、見られない項目を「なし」と判定してください。
+        あなたはAI動画鑑識の専門家です。提供された3枚のフレーム画像（1枚目と2枚目は連続した時間帯、3枚目は後半）を比較・分析し、以下の12項目について生成AIやディープフェイク特有の異変がある場合は「あり」、ない場合は「なし」と判定してください。
 
         【判定基準】
-        ・単なる映画やドラマの色調補正・照明演出は「なし」とする。
-        ・指や顔の微細な歪み、背景文字の崩れ、テクスチャの過度な滑らかさ、1枚目と2枚目の間での不自然な形状変化（モーフィング）があれば厳格に「あり」と判定する。
+        ・単なる映画やドラマの色調補正・照明演出・カメラのボケ味は「なし」とする。
+        ・AI生成特有の破綻や違和感（文字化け、不自然な表情変化・口の動き・背景の動き、画面端のAI生成マーク、太陽と影の矛盾、瞳の反射光の不自然さ、指の本数異常、過度な肌の平滑さ、焦点の不一致、空間のねじれ）が少しでも確認できる場合は「あり」と判定する。
 
         理由・解説・総括は一切不要です。以下の形式通りに「あり」または「なし」のみを出力してください。
 
-        1. 物理法則の破綻：
-        2. 影と光源の矛盾：
-        3. 画面のちらつき・アーティファクト：
-        4. 顔や手足の形状の崩れ・変形：
-        5. 背景や文字の不自然な崩れ：
-        6. 時系列や連続性の不自然さ：
-        7. エッジや境界線の不自然な処理：
-        8. ノイズの入り方の偏り：
-        9. 色合いやホワイトバランスの急変：
-        10. 遠近法（パース）の異常な歪み：
-        11. 人物や物体の透明化・すり抜け：
-        12. 全体的なAI特有の違和感：
+        1. 文字化け：
+        2. 表情変化：
+        3. 遠近図法：
+        4. おかしな口の動き：
+        5. 背景の動き：
+        6. AI生成マーク：
+        7. 太陽と影：
+        8. 瞳の反射光：
+        9. 指の数：
+        10. きれいすぎる：
+        11. 焦点の一致：
+        12. 空間のねじれ：
         """
         
         contents = [prompt] + frames
@@ -85,15 +126,19 @@ def analyze_video(video_file):
         return f"エラーが発生しました: {str(e)}"
 
 with gr.Blocks() as demo:
-    gr.Markdown("## AI動画チェッカー (12項目判定)")
+    gr.Markdown("## AI動画チェッカー (12項目判定 / URL対応)")
     with gr.Row():
         with gr.Column():
-            video_input = gr.Video(label="判定したい動画をアップロード")
+            url_input = gr.Textbox(
+                label="動画URL (X / TikTok / YouTube)",
+                placeholder="https://x.com/... または https://www.tiktok.com/... または https://youtu.be/..."
+            )
+            video_input = gr.Video(label="または動画を直接アップロード")
             submit_btn = gr.Button("分析スタート")
         with gr.Column():
             result_output = gr.Textbox(label="判定結果", lines=14)
             
-    submit_btn.click(fn=analyze_video, inputs=video_input, outputs=result_output)
+    submit_btn.click(fn=analyze_video, inputs=[video_input, url_input], outputs=result_output)
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 7860))

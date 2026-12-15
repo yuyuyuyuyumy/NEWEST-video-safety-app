@@ -1,4 +1,4 @@
-google-generativeai
+google-genai
 gradio
 opencv-python
 numpy

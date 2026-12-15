@@ -1,6 +1,5 @@
-anthropic
+google-generativeai
 gradio
-yt-dlp
 opencv-python
 numpy
 Pillow

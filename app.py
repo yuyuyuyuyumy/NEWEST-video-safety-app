@@ -8,7 +8,7 @@ from PIL import Image
 # 1. Gemini APIクライアントの初期化
 client = genai.Client()
 
-def extract_frames(video_path, num_frames=2):
+def extract_frames(video_path):
     cap = cv2.VideoCapture(video_path)
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     frames = []
@@ -16,7 +16,8 @@ def extract_frames(video_path, num_frames=2):
     if total_frames == 0:
         return frames
         
-    ratios = [0.2, 0.7]
+    # 連続する動きの破綻（25%と30%）と、後半の変化（70%）を見るため3枚抽出
+    ratios = [0.25, 0.30, 0.70]
     for r in ratios:
         target_frame = int(total_frames * r)
         cap.set(cv2.CAP_PROP_POS_FRAMES, target_frame)
@@ -24,7 +25,8 @@ def extract_frames(video_path, num_frames=2):
         if ret:
             frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             pil_img = Image.fromarray(frame_rgb)
-            pil_img.thumbnail((280, 280))
+            # AI特有の微細な崩れを判別できる最低限の解像度（512x512）に設定
+            pil_img.thumbnail((512, 512))
             frames.append(pil_img)
             
     cap.release()
@@ -35,14 +37,17 @@ def analyze_video(video_file):
         return "動画がアップロードされていません。"
         
     try:
-        frames = extract_frames(video_file, num_frames=2)
+        frames = extract_frames(video_file)
         if not frames:
             return "動画から画像を抽出できませんでした。"
 
         prompt = """
-        提供された2つのフレーム画像を分析し、AI生成やディープフェイク特有の破綻があるか、以下の12項目について判定してください。
-        ※映画やドラマのセット・VFX・照明演出などの実写映像は「なし」と判定してください。
-        
+        あなたはAI動画鑑識の専門家です。提供された3枚のフレーム画像（1枚目と2枚目は連続した時間帯、3枚目は後半）を厳密に比較・分析し、生成AIやディープフェイク特有の破綻が少しでも見られる項目を「あり」、見られない項目を「なし」と判定してください。
+
+        【判定基準】
+        ・単なる映画やドラマの色調補正・照明演出は「なし」とする。
+        ・指や顔の微細な歪み、背景文字の崩れ、テクスチャの過度な滑らかさ、1枚目と2枚目の間での不自然な形状変化（モーフィング）があれば厳格に「あり」と判定する。
+
         理由・解説・総括は一切不要です。以下の形式通りに「あり」または「なし」のみを出力してください。
 
         1. 物理法則の破綻：

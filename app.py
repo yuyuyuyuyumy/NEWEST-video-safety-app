@@ -30,13 +30,13 @@ class QuietLogger:
         pass
 
 def extract_youtube_id(url):
-    """YouTubeの各種URLから11桁の動画IDを抽出する"""
+    """YouTubeの各種URL（通常・Shorts・youtu.be等）から11桁の動画IDを抽出する"""
     pattern = r'(?:v=|\/shorts\/|youtu\.be\/|\/embed\/|\/v\/)([0-9A-Za-z_-]{11})'
     match = re.search(pattern, url)
     return match.group(1) if match else None
 
 def fetch_youtube_fallback_data(video_id):
-    """YouTubeのボット制限時に、シーン画像と動画タイトル・投稿者名を直接取得する"""
+    """年齢制限や限定公開などでYouTube直接解析が弾かれた場合のバックアップ取得"""
     frames = []
     meta_info = ""
 
@@ -76,7 +76,6 @@ def fetch_tiktok_fallback(url, temp_dir):
     """TikTokの制限(10231等)時に外部APIおよびoEmbed経由で動画または画像・投稿文を取得する"""
     meta_info = ""
 
-    # 1. 外部中継API（POST送信）で動画MP4またはカバー画像を取得
     try:
         post_data = urllib.parse.urlencode({"url": url, "hd": 1}).encode("utf-8")
         req = urllib.request.Request(
@@ -121,7 +120,6 @@ def fetch_tiktok_fallback(url, temp_dir):
     except Exception:
         pass
 
-    # 2. バックアップ：TikTok公式oEmbed APIからサムネイルとキャプションを取得
     try:
         target_url = url.split("?")[0]
         if "vt.tiktok.com" in url or "vm.tiktok.com" in url:
@@ -154,7 +152,7 @@ def fetch_tiktok_fallback(url, temp_dir):
     return None, [], meta_info
 
 def download_video_from_url(url, temp_dir):
-    """X / TikTok / YouTube から軽量MP4（音声付き）を一時保存する"""
+    """X / TikTok 等のURLから軽量MP4（音声付き）を一時保存する"""
     ydl_opts = {
         'format': 'best[ext=mp4][height<=480]/best[ext=mp4][height<=720]/best[ext=mp4]/best',
         'outtmpl': os.path.join(temp_dir, 'video.%(ext)s'),
@@ -163,17 +161,7 @@ def download_video_from_url(url, temp_dir):
         'no_warnings': True,
         'logger': QuietLogger(),
         'http_headers': {'User-Agent': BROWSER_UA},
-        'extractor_args': {
-            'youtube': {
-                'player_client': ['ios', 'android', 'tv_embedded']
-            }
-        },
     }
-
-    for cookie_path in ['/etc/secrets/cookies.txt', 'cookies.txt']:
-        if os.path.exists(cookie_path):
-            ydl_opts['cookiefile'] = cookie_path
-            break
 
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(url, download=True)
@@ -186,7 +174,7 @@ def download_video_from_url(url, temp_dir):
     return None
 
 def prepare_video_content(video_path):
-    """動画をGeminiに直接渡す形式に変換"""
+    """ローカル動画をGeminiに直接渡す形式に変換"""
     file_size = os.path.getsize(video_path)
     if file_size <= 15 * 1024 * 1024:
         with open(video_path, "rb") as f:
@@ -199,6 +187,73 @@ def prepare_video_content(video_path):
             uploaded_file = client.files.get(name=uploaded_file.name)
         return uploaded_file, uploaded_file
 
+def build_prompt(user_context, extra_meta_info):
+    """補足情報とメタデータを組み込んだ鑑定プロンプトを作成する"""
+    context_parts = []
+    if user_context:
+        context_parts.append(f"ユーザーからの状況説明・補足情報：「{user_context}」")
+    if extra_meta_info:
+        context_parts.append(extra_meta_info)
+
+    context_instruction = (
+        "\n".join(context_parts)
+        if context_parts
+        else "ユーザーからの状況説明・補足情報：なし（メディア内容のみで判断すること）"
+    )
+
+    return f"""
+    あなたはAI動画鑑識およびファクトチェックの専門家です。提供されたメディアと、補足情報を照らし合わせて厳格に分析してください。
+
+    【補足情報】
+    {context_instruction}
+
+    【絶対厳守の判定ルール】
+    1. まず「映像で誰が何をしているか」「音声・タイトルからどんな内容か」を客観的に事実確認すること。
+    2. 項目13（常識・フェイク判定）は、ユーザーからの状況説明・動画タイトル・映像・音声を組み合わせて判断すること：
+       ・ユーザーから「赤ちゃんが流暢に喋っている」「動物が話す」「〇〇の災害映像という投稿」などの状況説明がある場合、制限により画像のみ（音声なし）の分析であっても、その内容が現実の常識・物理法則・生物学に反する（またはフェイクの疑いがある）場合は、項目13を必ず「あり」と判定すること。
+       ・逆にユーザーから「日本のドラマのワンシーン」「映画のVFX」などの正当な実写作品の補足がある場合は、演出や特殊効果を理由に項目13を「あり」にしないこと。
+       ・ユーザーからの入力が空欄の場合は、映像・音声・動画タイトルそのものから「乳幼児や動物が話す」「あり得ない現象」「有名人の不自然な発言」「釣り・フェイクニュース的なタイトル」などの要素があれば「あり」と判定すること。
+    3. 上記の常識外の言動やリップシンクが認められる場合、ジョークやアフレコであっても項目4（口の動き）および項目13（常識・フェイク判定）は厳格に「あり」とすること。
+
+    余計な前置きや総括は一切不要です。必ず以下の出力形式のみを厳守してください。
+
+    【映像と音声の事実】
+    ・（何が映っていて、どんな声・音・タイトル内容かを1〜2行で簡潔に記載）
+
+    1. 文字化け：
+    2. 表情変化：
+    3. 遠近図法：
+    4. おかしな口の動き：
+    5. 背景の動き：
+    6. AI生成マーク：
+    7. 太陽と影：
+    8. 瞳の反射光：
+    9. 指の数：
+    10. きれいすぎる：
+    11. 焦点の一致：
+    12. 空間のねじれ：
+    13. 常識・フェイク判定：
+
+    【引っかかった理由】
+    ・（「あり」と判定した項目がある場合のみ、何が不自然か・補足情報と照らし合わせてどこが常識に反するかを簡潔に箇条書きで記載。すべて「なし」の場合は「なし」とだけ記載）
+    """
+
+def call_gemini(contents):
+    """503エラー時の自動リトライ付きでGemini APIを呼び出す"""
+    max_retries = 2
+    for attempt in range(max_retries):
+        try:
+            response = client.models.generate_content(
+                model='gemini-3.5-flash-lite',
+                contents=contents
+            )
+            return response.text.strip()
+        except Exception as api_err:
+            if "503" in str(api_err) and attempt < max_retries - 1:
+                time.sleep(1)
+                continue
+            raise api_err
+
 def analyze_video(video_file, video_url, user_context):
     video_url = (video_url or "").strip()
     user_context = (user_context or "").strip()
@@ -208,6 +263,29 @@ def analyze_video(video_file, video_url, user_context):
 
     uploaded_remote_file = None
     try:
+        # 1. YouTube URLの場合：サーバーでダウンロードせずGemini APIへ直接URLを渡す
+        if video_url:
+            yt_id = extract_youtube_id(video_url)
+            if yt_id:
+                yt_watch_url = f"https://www.youtube.com/watch?v={yt_id}"
+                prompt = build_prompt(user_context, "")
+                try:
+                    yt_part = types.Part.from_uri(
+                        file_uri=yt_watch_url,
+                        mime_type="video/mp4",
+                    )
+                    result_text = call_gemini([yt_part, prompt])
+                    return "【分析モード：YouTube動画・音声を直接分析】\n\n" + result_text
+                except Exception:
+                    # 非公開・年齢制限等で直接解析できない場合のみ画像＋タイトル分析へフォールバック
+                    fallback_frames, extra_meta_info = fetch_youtube_fallback_data(yt_id)
+                    if not fallback_frames:
+                        return "YouTube動画を取得できませんでした（非公開・年齢制限・削除済みの可能性があります）。"
+                    prompt = build_prompt(user_context, extra_meta_info)
+                    result_text = call_gemini([prompt] + fallback_frames)
+                    return "【分析モード：画像＋タイトル分析（制限動画のため音声未取得）】\n\n" + result_text
+
+        # 2. TikTok / X / 直接アップロード動画の場合
         target_video_path = None
         fallback_frames = []
         extra_meta_info = ""
@@ -217,10 +295,7 @@ def analyze_video(video_file, video_url, user_context):
                 try:
                     target_video_path = download_video_from_url(video_url, temp_dir)
                 except Exception as dl_err:
-                    yt_id = extract_youtube_id(video_url)
-                    if yt_id:
-                        fallback_frames, extra_meta_info = fetch_youtube_fallback_data(yt_id)
-                    elif "tiktok.com" in video_url.lower():
+                    if "tiktok.com" in video_url.lower():
                         target_video_path, fallback_frames, extra_meta_info = fetch_tiktok_fallback(video_url, temp_dir)
 
                     if not target_video_path and not fallback_frames:
@@ -234,77 +309,17 @@ def analyze_video(video_file, video_url, user_context):
             else:
                 target_video_path = video_file
 
-            context_parts = []
-            if user_context:
-                context_parts.append(f"ユーザーからの状況説明・補足情報：「{user_context}」")
-            if extra_meta_info:
-                context_parts.append(extra_meta_info)
-
-            context_instruction = (
-                "\n".join(context_parts)
-                if context_parts
-                else "ユーザーからの状況説明・補足情報：なし（メディア内容のみで判断すること）"
-            )
-
-            prompt = f"""
-            あなたはAI動画鑑識およびファクトチェックの専門家です。提供されたメディアと、補足情報を照らし合わせて厳格に分析してください。
-
-            【補足情報】
-            {context_instruction}
-
-            【絶対厳守の判定ルール】
-            1. まず「映像で誰が何をしているか」「音声・タイトルからどんな内容か」を客観的に事実確認すること。
-            2. 項目13（常識・フェイク判定）は、ユーザーからの状況説明・動画タイトル・映像・音声を組み合わせて判断すること：
-               ・ユーザーから「赤ちゃんが流暢に喋っている」「動物が話す」「〇〇の災害映像という投稿」などの状況説明がある場合、制限により画像のみ（音声なし）の分析であっても、その内容が現実の常識・物理法則・生物学に反する（またはフェイクの疑いがある）場合は、項目13を必ず「あり」と判定すること。
-               ・逆にユーザーから「日本のドラマのワンシーン」「映画のVFX」などの正当な実写作品の補足がある場合は、演出や特殊効果を理由に項目13を「あり」にしないこと。
-               ・ユーザーからの入力が空欄の場合は、映像・音声・動画タイトルそのものから「乳幼児や動物が話す」「あり得ない現象」「有名人の不自然な発言」「釣り・フェイクニュース的なタイトル」などの要素があれば「あり」と判定すること。
-            3. 上記の常識外の言動やリップシンクが認められる場合、ジョークやアフレコであっても項目4（口の動き）および項目13（常識・フェイク判定）は厳格に「あり」とすること。
-
-            余計な前置きや総括は一切不要です。必ず以下の出力形式のみを厳守してください。
-
-            【映像と音声の事実】
-            ・（何が映っていて、どんな声・音・タイトル内容かを1〜2行で簡潔に記載）
-
-            1. 文字化け：
-            2. 表情変化：
-            3. 遠近図法：
-            4. おかしな口の動き：
-            5. 背景の動き：
-            6. AI生成マーク：
-            7. 太陽と影：
-            8. 瞳の反射光：
-            9. 指の数：
-            10. きれいすぎる：
-            11. 焦点の一致：
-            12. 空間のねじれ：
-            13. 常識・フェイク判定：
-
-            【引っかかった理由】
-            ・（「あり」と判定した項目がある場合のみ、何が不自然か・補足情報と照らし合わせてどこが常識に反するかを簡潔に箇条書きで記載。すべて「なし」の場合は「なし」とだけ記載）
-            """
+            prompt = build_prompt(user_context, extra_meta_info)
 
             if target_video_path:
                 mode_label = "【分析モード：動画・音声を直接分析】\n\n"
                 media_part, uploaded_remote_file = prepare_video_content(target_video_path)
-                contents = [media_part, prompt]
+                result_text = call_gemini([media_part, prompt])
             else:
                 mode_label = "【分析モード：画像＋投稿文分析（制限により音声・動き未取得）】\n\n"
-                contents = [prompt] + fallback_frames
+                result_text = call_gemini([prompt] + fallback_frames)
 
-            max_retries = 2
-            for attempt in range(max_retries):
-                try:
-                    response = client.models.generate_content(
-                        model='gemini-3.5-flash-lite',
-                        contents=contents
-                    )
-                    return mode_label + response.text.strip()
-                except Exception as api_err:
-                    if "503" in str(api_err) and attempt < max_retries - 1:
-                        time.sleep(1)
-                        continue
-                    else:
-                        raise api_err
+            return mode_label + result_text
 
     except Exception as e:
         return f"エラーが発生しました: {str(e)}"
@@ -316,7 +331,7 @@ def analyze_video(video_file, video_url, user_context):
                 pass
 
 with gr.Blocks() as demo:
-    gr.Markdown("## AI動画・フェイクチェッカー (動画直接分析 / 状況補足対応)")
+    gr.Markdown("## AI動画・フェイクチェッカー (YouTube直接解析 / 状況補足対応)")
     with gr.Row():
         with gr.Column():
             context_input = gr.Textbox(
@@ -324,8 +339,8 @@ with gr.Blocks() as demo:
                 placeholder="例：赤ちゃんが流暢に喋っている / 日本のドラマのワンシーン / 〇〇の災害という投稿"
             )
             url_input = gr.Textbox(
-                label="動画URL (X / TikTok / YouTube/Instagramなど...)",
-                placeholder="https://x.com/... または https://www.tiktok.com/... など"
+                label="動画URL (YouTube / X / TikTok)",
+                placeholder="https://youtu.be/... または https://x.com/... または https://www.tiktok.com/..."
             )
             video_input = gr.Video(label="または動画を直接アップロード")
             submit_btn = gr.Button("分析スタート")

@@ -37,24 +37,43 @@ def extract_youtube_id(url):
     match = re.search(pattern, url)
     return match.group(1) if match else None
 
+def download_file_with_hard_limit(url, dest_path, max_seconds=8, max_bytes=15 * 1024 * 1024):
+    """低速回線での100秒待ちを防ぐため、絶対時間（最大8秒）とサイズ上限で強制打ち切りする"""
+    t0 = time.time()
+    req = urllib.request.Request(url, headers={"User-Agent": BROWSER_UA})
+    with urllib.request.urlopen(req, timeout=4) as resp, open(dest_path, "wb") as f:
+        downloaded = 0
+        while True:
+            if time.time() - t0 > max_seconds:
+                raise TimeoutError("Download hard timeout")
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            downloaded += len(chunk)
+            if downloaded > max_bytes:
+                raise ValueError("File too large")
+            f.write(chunk)
+
 def compress_video_for_fast_analysis(input_path, temp_dir):
-    """ffmpegが使える場合、冒頭12秒・軽量サイズに高速圧縮して40秒以内完了を支える"""
+    """秒間8コマ・横幅360px・冒頭12秒に超高速圧縮し、Renderの非力なCPUでも1〜2秒で終わらせる"""
     if not shutil.which("ffmpeg"):
         return input_path
     try:
-        if os.path.getsize(input_path) <= 1.5 * 1024 * 1024:
+        # すでに1MB以下の超軽量動画ならそのまま使う
+        if os.path.getsize(input_path) <= 1.0 * 1024 * 1024:
             return input_path
 
         output_path = os.path.join(temp_dir, "fast_input.mp4")
         cmd = [
             "ffmpeg", "-y", "-i", input_path,
             "-t", "12",
-            "-vf", "scale='min(480,iw)':-2",
-            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "30",
-            "-c:a", "aac", "-b:a", "64k",
+            "-r", "8",
+            "-vf", "scale='min(360,iw)':-2",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "32",
+            "-c:a", "aac", "-b:a", "48k",
             output_path
         ]
-        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=True)
+        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=True)
         if os.path.exists(output_path) and os.path.getsize(output_path) > 0:
             return output_path
     except Exception:
@@ -99,10 +118,11 @@ def fetch_youtube_fallback_data(video_id):
     return frames, meta_info
 
 def fetch_tiktok_fast(url, temp_dir):
-    """TikTokから外部APIおよびoEmbed経由で短時間タイムアウト（最大約10秒）で取得する"""
+    """TikTokから外部APIおよびoEmbed経由で合計10秒以内に高速取得する"""
     meta_info = ""
+    cover_link = None
 
-    # 1. 外部中継API（タイムアウト短縮版）
+    # 1. 外部中継API（メタデータ＋動画URL取得）
     try:
         post_data = urllib.parse.urlencode({"url": url, "hd": 0}).encode("utf-8")
         req = urllib.request.Request(
@@ -124,21 +144,25 @@ def fetch_tiktok_fast(url, temp_dir):
             if title or author:
                 meta_info = f"TikTok投稿文：「{title}」 / 投稿者：「{author}」"
 
+            cover_link = data.get("origin_cover") or data.get("cover")
+            if cover_link and cover_link.startswith("/"):
+                cover_link = "https://www.tikwm.com" + cover_link
+
             video_link = data.get("play") or data.get("wmplay")
             if video_link:
                 if video_link.startswith("/"):
                     video_link = "https://www.tikwm.com" + video_link
                 mp4_path = os.path.join(temp_dir, "tiktok_fallback.mp4")
-                req_vid = urllib.request.Request(video_link, headers={"User-Agent": BROWSER_UA})
-                with urllib.request.urlopen(req_vid, timeout=6) as vid_resp, open(mp4_path, "wb") as f:
-                    f.write(vid_resp.read())
-                if os.path.exists(mp4_path) and os.path.getsize(mp4_path) > 0:
-                    return mp4_path, [], meta_info
+                try:
+                    # 動画本体は最大7秒まで。遅ければ即打ち切って下のカバー画像へ逃がす
+                    download_file_with_hard_limit(video_link, mp4_path, max_seconds=7)
+                    if os.path.exists(mp4_path) and os.path.getsize(mp4_path) > 0:
+                        return mp4_path, [], meta_info
+                except Exception:
+                    if os.path.exists(mp4_path):
+                        os.remove(mp4_path)
 
-            cover_link = data.get("origin_cover") or data.get("cover")
             if cover_link:
-                if cover_link.startswith("/"):
-                    cover_link = "https://www.tikwm.com" + cover_link
                 req_img = urllib.request.Request(cover_link, headers={"User-Agent": BROWSER_UA})
                 with urllib.request.urlopen(req_img, timeout=3) as img_resp:
                     pil_img = Image.open(io.BytesIO(img_resp.read())).convert("RGB")
@@ -180,7 +204,7 @@ def fetch_tiktok_fast(url, temp_dir):
     return None, [], meta_info
 
 def download_video_from_url(url, temp_dir):
-    """X等のURLから軽量MP4を一時保存する（タイムアウト短縮）"""
+    """X等のURLから軽量MP4を一時保存する（巨大ファイル防止付き）"""
     ydl_opts = {
         'format': 'worst[ext=mp4][height>=240]/best[ext=mp4][height<=480]/best[ext=mp4]/best',
         'outtmpl': os.path.join(temp_dir, 'video.%(ext)s'),
@@ -188,6 +212,7 @@ def download_video_from_url(url, temp_dir):
         'quiet': True,
         'no_warnings': True,
         'socket_timeout': 4,
+        'max_filesize': 15 * 1024 * 1024,
         'logger': QuietLogger(),
         'http_headers': {'User-Agent': BROWSER_UA},
     }
@@ -203,7 +228,7 @@ def download_video_from_url(url, temp_dir):
     return None
 
 def prepare_video_content(video_path, temp_dir):
-    """動画を高速圧縮したうえでGeminiに直接渡す形式に変換"""
+    """動画を高速圧縮したうえでインライン送信（即時処理）に収める"""
     fast_path = compress_video_for_fast_analysis(video_path, temp_dir)
     file_size = os.path.getsize(fast_path)
     if file_size <= 15 * 1024 * 1024:
@@ -212,7 +237,10 @@ def prepare_video_content(video_path, temp_dir):
         return types.Part.from_bytes(data=video_bytes, mime_type="video/mp4"), None
     else:
         uploaded_file = client.files.upload(file=fast_path)
+        wait_start = time.time()
         while uploaded_file.state.name == "PROCESSING":
+            if time.time() - wait_start > 15:
+                raise TimeoutError("動画サイズが大きすぎて処理に時間がかかっています。15秒以内の短い動画をお試しください。")
             time.sleep(0.5)
             uploaded_file = client.files.get(name=uploaded_file.name)
         return uploaded_file, uploaded_file
@@ -276,7 +304,7 @@ def build_prompt(user_context, extra_meta_info):
     """
 
 def build_balanced_config():
-    """精度を維持しつつ長考だけを抑えて40秒以内完了を支える設定"""
+    """精度を維持しつつ長考だけを抑える設定"""
     try:
         return types.GenerateContentConfig(
             thinking_config=types.ThinkingConfig(thinking_budget=512)
@@ -310,13 +338,14 @@ def call_gemini(contents):
                 break
     raise last_err
 
-def format_final_output(mode_header, result_text, t_start, t_ready):
-    """判定結果の最後に経過時間を付与する"""
+def format_final_output(mode_header, result_text, t_start, t_fetched, t_ready):
+    """判定結果の最後に3段階の経過時間を付与する"""
     t_end = time.time()
-    fetch_sec = round(t_ready - t_start, 1)
+    dl_sec = round(t_fetched - t_start, 1)
+    prep_sec = round(t_ready - t_fetched, 1)
     ai_sec = round(t_end - t_ready, 1)
     total_sec = round(t_end - t_start, 1)
-    time_footer = f"\n\n【処理時間】合計 {total_sec}秒（取得・準備 {fetch_sec}秒 / AI解析 {ai_sec}秒）"
+    time_footer = f"\n\n【処理時間】合計 {total_sec}秒（取得 {dl_sec}秒 / 圧縮・準備 {prep_sec}秒 / AI解析 {ai_sec}秒）"
     return mode_header + result_text + time_footer
 
 def analyze_video(video_file, video_url, user_context):
@@ -336,7 +365,8 @@ def analyze_video(video_file, video_url, user_context):
             if yt_id:
                 yt_watch_url = f"https://www.youtube.com/watch?v={yt_id}"
                 prompt = build_prompt(user_context, "")
-                t_ready = time.time()
+                t_fetched = time.time()
+                t_ready = t_fetched
                 try:
                     try:
                         yt_part = types.Part(
@@ -355,19 +385,22 @@ def analyze_video(video_file, video_url, user_context):
                         "【分析モード：YouTube動画・音声を直接分析】\n\n",
                         result_text,
                         t_start,
+                        t_fetched,
                         t_ready
                     )
                 except Exception:
                     fallback_frames, extra_meta_info = fetch_youtube_fallback_data(yt_id)
                     if not fallback_frames:
                         return "YouTube動画を取得できませんでした（非公開・年齢制限・削除済みの可能性があります）。"
-                    t_ready = time.time()
+                    t_fetched = time.time()
+                    t_ready = t_fetched
                     prompt = build_prompt(user_context, extra_meta_info)
                     result_text = call_gemini([prompt] + fallback_frames)
                     return format_final_output(
                         "【分析モード：画像＋タイトル分析（制限動画のため音声未取得）】\n\n",
                         result_text,
                         t_start,
+                        t_fetched,
                         t_ready
                     )
 
@@ -390,6 +423,7 @@ def analyze_video(video_file, video_url, user_context):
             else:
                 target_video_path = video_file
 
+            t_fetched = time.time()
             prompt = build_prompt(user_context, extra_meta_info)
 
             if target_video_path:
@@ -400,15 +434,17 @@ def analyze_video(video_file, video_url, user_context):
                     "【分析モード：動画・音声を直接分析】\n\n",
                     result_text,
                     t_start,
+                    t_fetched,
                     t_ready
                 )
             else:
-                t_ready = time.time()
+                t_ready = t_fetched
                 result_text = call_gemini([prompt] + fallback_frames)
                 return format_final_output(
                     "【分析モード：画像＋投稿文分析（制限により音声・動き未取得）】\n\n",
                     result_text,
                     t_start,
+                    t_fetched,
                     t_ready
                 )
 

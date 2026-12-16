@@ -188,7 +188,7 @@ def prepare_video_content(video_path):
         return uploaded_file, uploaded_file
 
 def build_prompt(user_context, extra_meta_info):
-    """補足情報とメタデータを組み込んだ鑑定プロンプトを作成する"""
+    """補足情報とメタデータを組み込んだ厳格な鑑定プロンプトを作成する"""
     context_parts = []
     if user_context:
         context_parts.append(f"ユーザーからの状況説明・補足情報：「{user_context}」")
@@ -198,27 +198,31 @@ def build_prompt(user_context, extra_meta_info):
     context_instruction = (
         "\n".join(context_parts)
         if context_parts
-        else "ユーザーからの状況説明・補足情報：なし（メディア内容のみで判断すること）"
+        else "ユーザーからの状況説明・補足情報：なし（メディア内容のみで厳格に判断すること）"
     )
 
     return f"""
-    あなたはAI動画鑑識およびファクトチェックの専門家です。提供されたメディアと、補足情報を照らし合わせて厳格に分析してください。
+    あなたはAI動画鑑識およびディープフェイク検出の専門家です。提供されたメディアをフレーム単位の動き・物理法則・人物の妥当性の観点から極めて厳格に分析してください。
 
     【補足情報】
     {context_instruction}
 
-    【絶対厳守の判定ルール】
-    1. まず「映像で誰が何をしているか」「音声・タイトルからどんな内容か」を客観的に事実確認すること。
-    2. 項目13（常識・フェイク判定）は、ユーザーからの状況説明・動画タイトル・映像・音声を組み合わせて判断すること：
-       ・ユーザーから「赤ちゃんが流暢に喋っている」「動物が話す」「〇〇の災害映像という投稿」などの状況説明がある場合、制限により画像のみ（音声なし）の分析であっても、その内容が現実の常識・物理法則・生物学に反する（またはフェイクの疑いがある）場合は、項目13を必ず「あり」と判定すること。
-       ・逆にユーザーから「日本のドラマのワンシーン」「映画のVFX」などの正当な実写作品の補足がある場合は、演出や特殊効果を理由に項目13を「あり」にしないこと。
-       ・ユーザーからの入力が空欄の場合は、映像・音声・動画タイトルそのものから「乳幼児や動物が話す」「あり得ない現象」「有名人の不自然な発言」「釣り・フェイクニュース的なタイトル」などの要素があれば「あり」と判定すること。
-    3. 上記の常識外の言動やリップシンクが認められる場合、ジョークやアフレコであっても項目4（口の動き）および項目13（常識・フェイク判定）は厳格に「あり」とすること。
+    【絶対厳守の判定ルール（甘口判定・見逃し厳禁）】
+    1. 疑わしきは「あり」と判定すること。「本人の企画動画かもしれない」「コスプレやモノマネかもしれない」「ジョーク動画だろう」と好意的に解釈して「なし」に倒すことは一切禁止する。
+    2. 著名人ディープフェイクの検出（項目2・項目13）：
+       ・実在の著名人・実業家・政治家・芸能人（例：堀江貴文など）に似た人物が、「奇妙なダンスを踊る」「野菜や謎の物体を持って踊る」「不自然な発言や奇行をする」映像は、AI生成または顔差し替え（ディープフェイク）として必ず項目13（常識・フェイク判定）を「あり」と判定すること。
+       ・顔を動かした際に輪郭やパーツが微妙にモーフィングする・貼り付けたような違和感がある場合は項目2（表情変化）も「あり」とすること。
+    3. AI動画特有の物理破綻・小道具の変形（項目9・項目12）：
+       ・手に持っている物体（野菜、食べ物、道具など）の形が動いている間に微妙に歪む・溶ける・指や体にめり込む場合は、項目9（指の数）または項目12（空間のねじれ）を「あり」とすること。
+       ・関節や体の動きがAI特有の無重力・ぬるぬるとした不自然な動きになっている場合も「あり」と判定すること。
+    4. 常識外の言動（項目4・項目13）：
+       ・赤ちゃんや動物が流暢に話す、物理法則に反する現象が起きている場合は、アフレコや演出であっても項目4および項目13を「あり」とすること。
+       ・例外として、ユーザーから「日本のドラマのワンシーン」「映画のVFX」などの正当な実写作品の補足が明記されている場合のみ、演出を理由に項目13を「あり」にしないこと。
 
     余計な前置きや総括は一切不要です。必ず以下の出力形式のみを厳守してください。
 
     【映像と音声の事実】
-    ・（何が映っていて、どんな声・音・タイトル内容かを1〜2行で簡潔に記載）
+    ・（誰が何を持ってどんな動き・発言をしているかを1〜2行で客観的に記載）
 
     1. 文字化け：
     2. 表情変化：
@@ -235,24 +239,28 @@ def build_prompt(user_context, extra_meta_info):
     13. 常識・フェイク判定：
 
     【引っかかった理由】
-    ・（「あり」と判定した項目がある場合のみ、何が不自然か・補足情報と照らし合わせてどこが常識に反するかを簡潔に箇条書きで記載。すべて「なし」の場合は「なし」とだけ記載）
+    ・（「あり」と判定した項目がある場合のみ、AI特有のどの違和感・物理破綻・ディープフェイク要素に引っかかったかを簡潔に箇条書きで記載。すべて「なし」の場合は「なし」とだけ記載）
     """
 
 def call_gemini(contents):
-    """503エラー時の自動リトライ付きでGemini APIを呼び出す"""
-    max_retries = 2
-    for attempt in range(max_retries):
-        try:
-            response = client.models.generate_content(
-                model='gemini-3.5-flash-lite',
-                contents=contents
-            )
-            return response.text.strip()
-        except Exception as api_err:
-            if "503" in str(api_err) and attempt < max_retries - 1:
-                time.sleep(1)
-                continue
-            raise api_err
+    """高精度モデル(gemini-3.5-flash)を優先し、混雑時や制限時は自動リトライ・フォールバックする"""
+    models_to_try = ['gemini-3.5-flash', 'gemini-3.5-flash-lite']
+    last_err = None
+    for model_name in models_to_try:
+        for attempt in range(2):
+            try:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=contents
+                )
+                return response.text.strip()
+            except Exception as api_err:
+                last_err = api_err
+                if "503" in str(api_err) and attempt == 0:
+                    time.sleep(1)
+                    continue
+                break
+    raise last_err
 
 def analyze_video(video_file, video_url, user_context):
     video_url = (video_url or "").strip()
@@ -277,7 +285,6 @@ def analyze_video(video_file, video_url, user_context):
                     result_text = call_gemini([yt_part, prompt])
                     return "【分析モード：YouTube動画・音声を直接分析】\n\n" + result_text
                 except Exception:
-                    # 非公開・年齢制限等で直接解析できない場合のみ画像＋タイトル分析へフォールバック
                     fallback_frames, extra_meta_info = fetch_youtube_fallback_data(yt_id)
                     if not fallback_frames:
                         return "YouTube動画を取得できませんでした（非公開・年齢制限・削除済みの可能性があります）。"

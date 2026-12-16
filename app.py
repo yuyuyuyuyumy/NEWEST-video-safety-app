@@ -83,7 +83,6 @@ def fetch_tiktok_fallback(url, temp_dir):
 def download_video_from_url(url, temp_dir):
     """X / TikTok / YouTube から軽量MP4（音声付き）を一時保存する"""
     ydl_opts = {
-        # 高速処理とAPI転送量削減のため、音声付きの軽量MP4(480p以下優先)を取得
         'format': 'best[ext=mp4][height<=480]/best[ext=mp4][height<=720]/best[ext=mp4]/best',
         'outtmpl': os.path.join(temp_dir, 'video.%(ext)s'),
         'noplaylist': True,
@@ -113,7 +112,7 @@ def download_video_from_url(url, temp_dir):
     return None
 
 def prepare_video_content(video_path):
-    """動画をGeminiに直接渡す形式に変換（15MB以下は高速インライン送信、超過時はFiles APIを使用）"""
+    """動画をGeminiに直接渡す形式に変換"""
     file_size = os.path.getsize(video_path)
     if file_size <= 15 * 1024 * 1024:
         with open(video_path, "rb") as f:
@@ -126,8 +125,10 @@ def prepare_video_content(video_path):
             uploaded_file = client.files.get(name=uploaded_file.name)
         return uploaded_file, uploaded_file
 
-def analyze_video(video_file, video_url):
+def analyze_video(video_file, video_url, user_context):
     video_url = (video_url or "").strip()
+    user_context = (user_context or "").strip()
+
     if not video_file and not video_url:
         return "動画をアップロードするか、URLを入力してください。"
 
@@ -152,15 +153,29 @@ def analyze_video(video_file, video_url):
             else:
                 target_video_path = video_file
 
-            prompt = """
-            あなたはAI動画鑑識およびファクトチェックの専門家です。提供された動画（映像と音声の両方）を詳細に分析し、以下の13項目について生成AI・ディープフェイク・フェイクニュース特有の異変がある場合は「あり」、ない場合は「なし」と判定してください。
+            context_instruction = (
+                f"ユーザーからの状況説明・補足情報：「{user_context}」"
+                if user_context
+                else "ユーザーからの状況説明・補足情報：なし（メディア内容のみで判断すること）"
+            )
 
-            【重要な判定基準】
-            1. 映像・音声の整合性：見た目が実写のように自然でも、「赤ちゃんや動物が流暢に話す」「口の動きと声・表情・頬の筋肉が連動していない」「AI音声特有の平坦さや不自然な息継ぎがある」場合は、リップシンク／AI合成として厳格に「あり」と判定すること。
-            2. 常識・フェイクチェック（項目13）：「乳幼児が大人並みの言語を話す」「物理法則・生物学的にあり得ない現象」「有名人や政治家が不自然な発言をしているフェイクニュースの疑い」など、現実の常識に照らして明らかに不自然・虚偽である場合は「あり」と判定すること。
-            3. 実写ドラマ・映画との区別：ドラマや映画の演技、照明演出、カメラのボケ味は「なし」とすること。
+            prompt = f"""
+            あなたはAI動画鑑識およびファクトチェックの専門家です。提供されたメディアと、ユーザーからの状況説明を照らし合わせて厳格に分析してください。
+
+            【{context_instruction}】
+
+            【絶対厳守の判定ルール】
+            1. まず「映像で誰が何をしているか」「音声で誰が何を話しているか」を客観的に事実確認すること。
+            2. 項目13（常識・フェイク判定）は、ユーザーからの状況説明と映像・音声の両方を組み合わせて判断すること：
+               ・ユーザーから「赤ちゃんが流暢に喋っている」「動物が話す」「〇〇の災害映像という投稿」などの状況説明がある場合、制限により画像のみ（音声なし）の分析であっても、その内容が現実の常識・物理法則・生物学に反する（またはフェイクの疑いがある）場合は、項目13を必ず「あり」と判定すること。
+               ・逆にユーザーから「日本のドラマのワンシーン」「映画のVFX」などの正当な実写作品の補足がある場合は、演出や特殊効果を理由に項目13を「あり」にしないこと。
+               ・ユーザーからの入力が空欄の場合は、映像・音声そのものから「乳幼児や動物が話す」「あり得ない現象」「有名人の不自然な発言」など常識外・フェイクの要素があれば「あり」と判定すること。
+            3. 上記の常識外の言動やリップシンクが認められる場合、ジョークやアフレコであっても項目4（口の動き）および項目13（常識・フェイク判定）は厳格に「あり」とすること。
 
             余計な前置きや総括は一切不要です。必ず以下の出力形式のみを厳守してください。
+
+            【映像と音声の事実】
+            ・（何が映っていて、どんな声・音が流れているかを1〜2行で簡潔に記載）
 
             1. 文字化け：
             2. 表情変化：
@@ -177,13 +192,15 @@ def analyze_video(video_file, video_url):
             13. 常識・フェイク判定：
 
             【引っかかった理由】
-            ・（「あり」と判定した項目がある場合のみ、何が不自然か・常識に反するかを簡潔に箇条書きで記載。すべて「なし」の場合は「なし」とだけ記載）
+            ・（「あり」と判定した項目がある場合のみ、何が不自然か・ユーザーの補足と照らし合わせてどこが常識に反するかを簡潔に箇条書きで記載。すべて「なし」の場合は「なし」とだけ記載）
             """
 
             if target_video_path:
+                mode_label = "【分析モード：動画・音声を直接分析】\n\n"
                 media_part, uploaded_remote_file = prepare_video_content(target_video_path)
                 contents = [media_part, prompt]
             else:
+                mode_label = "【分析モード：画像のみ（制限により音声・動き未取得）】\n\n"
                 contents = [prompt] + fallback_frames
 
             max_retries = 2
@@ -193,7 +210,7 @@ def analyze_video(video_file, video_url):
                         model='gemini-3.5-flash-lite',
                         contents=contents
                     )
-                    return response.text.strip()
+                    return mode_label + response.text.strip()
                 except Exception as api_err:
                     if "503" in str(api_err) and attempt < max_retries - 1:
                         time.sleep(1)
@@ -211,9 +228,13 @@ def analyze_video(video_file, video_url):
                 pass
 
 with gr.Blocks() as demo:
-    gr.Markdown("## AI動画・フェイクチェッカー (動画直接分析 / 13項目判定)")
+    gr.Markdown("## AI動画・フェイクチェッカー (動画直接分析 / 状況補足対応)")
     with gr.Row():
         with gr.Column():
+            context_input = gr.Textbox(
+                label="状況・補足メモ（任意）",
+                placeholder="例：赤ちゃんが流暢に喋っている / 日本のドラマのワンシーン / 〇〇の災害という投稿"
+            )
             url_input = gr.Textbox(
                 label="動画URL (X / TikTok / YouTube)",
                 placeholder="https://x.com/... または https://www.tiktok.com/... または https://youtu.be/..."
@@ -221,9 +242,13 @@ with gr.Blocks() as demo:
             video_input = gr.Video(label="または動画を直接アップロード")
             submit_btn = gr.Button("分析スタート")
         with gr.Column():
-            result_output = gr.Textbox(label="判定結果", lines=18)
+            result_output = gr.Textbox(label="判定結果", lines=20)
 
-    submit_btn.click(fn=analyze_video, inputs=[video_input, url_input], outputs=result_output)
+    submit_btn.click(
+        fn=analyze_video,
+        inputs=[video_input, url_input, context_input],
+        outputs=result_output
+    )
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 7860))

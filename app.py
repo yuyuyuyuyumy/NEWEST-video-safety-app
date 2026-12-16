@@ -20,15 +20,40 @@ BROWSER_UA = (
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 
+class QuietLogger:
+    """yt-dlpのエラーログがRenderコンソールに赤字出力されるのを抑制する"""
+    def debug(self, msg):
+        pass
+    def warning(self, msg):
+        pass
+    def error(self, msg):
+        pass
+
 def extract_youtube_id(url):
     """YouTubeの各種URLから11桁の動画IDを抽出する"""
     pattern = r'(?:v=|\/shorts\/|youtu\.be\/|\/embed\/|\/v\/)([0-9A-Za-z_-]{11})'
     match = re.search(pattern, url)
     return match.group(1) if match else None
 
-def fetch_youtube_fallback_frames(video_id):
-    """YouTubeのボット制限で動画本体が取得できない場合のみ、シーン画像を取得する"""
+def fetch_youtube_fallback_data(video_id):
+    """YouTubeのボット制限時に、シーン画像と動画タイトル・投稿者名を直接取得する"""
     frames = []
+    meta_info = ""
+
+    try:
+        watch_url = f"https://www.youtube.com/watch?v={video_id}"
+        oembed_url = f"https://www.youtube.com/oembed?url={urllib.parse.quote(watch_url, safe='')}&format=json"
+        req_meta = urllib.request.Request(oembed_url, headers={'User-Agent': BROWSER_UA})
+        with urllib.request.urlopen(req_meta, timeout=5) as resp:
+            if resp.status == 200:
+                data = json.loads(resp.read().decode('utf-8'))
+                title = data.get("title", "")
+                author = data.get("author_name", "")
+                if title or author:
+                    meta_info = f"YouTube動画タイトル：「{title}」 / 投稿者：「{author}」"
+    except Exception:
+        pass
+
     candidates = ["maxresdefault", "hqdefault", "1", "2", "3"]
     for name in candidates:
         if len(frames) >= 4:
@@ -44,41 +69,89 @@ def fetch_youtube_fallback_frames(video_id):
                         frames.append(pil_img)
         except Exception:
             continue
-    return frames
+
+    return frames, meta_info
 
 def fetch_tiktok_fallback(url, temp_dir):
-    """TikTokの制限時に外部API経由で動画MP4（音声付き）を取得する"""
+    """TikTokの制限(10231等)時に外部APIおよびoEmbed経由で動画または画像・投稿文を取得する"""
+    meta_info = ""
+
+    # 1. 外部中継API（POST送信）で動画MP4またはカバー画像を取得
     try:
-        api_url = f"https://www.tikwm.com/api/?url={urllib.parse.quote(url, safe='')}"
-        req = urllib.request.Request(api_url, headers={'User-Agent': BROWSER_UA})
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            res_json = json.loads(resp.read().decode('utf-8'))
+        post_data = urllib.parse.urlencode({"url": url, "hd": 1}).encode("utf-8")
+        req = urllib.request.Request(
+            "https://www.tikwm.com/api/",
+            data=post_data,
+            headers={
+                "User-Agent": BROWSER_UA,
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Accept": "application/json",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            res_json = json.loads(resp.read().decode("utf-8"))
 
         if res_json.get("code") == 0 and isinstance(res_json.get("data"), dict):
             data = res_json["data"]
+            title = data.get("title", "")
+            author = (data.get("author") or {}).get("nickname", "")
+            if title or author:
+                meta_info = f"TikTok投稿文：「{title}」 / 投稿者：「{author}」"
+
             video_link = data.get("play") or data.get("wmplay")
             if video_link:
                 if video_link.startswith("/"):
                     video_link = "https://www.tikwm.com" + video_link
                 mp4_path = os.path.join(temp_dir, "tiktok_fallback.mp4")
-                req_vid = urllib.request.Request(video_link, headers={'User-Agent': BROWSER_UA})
+                req_vid = urllib.request.Request(video_link, headers={"User-Agent": BROWSER_UA})
                 with urllib.request.urlopen(req_vid, timeout=15) as vid_resp, open(mp4_path, "wb") as f:
                     f.write(vid_resp.read())
                 if os.path.exists(mp4_path) and os.path.getsize(mp4_path) > 0:
-                    return mp4_path, []
+                    return mp4_path, [], meta_info
 
             cover_link = data.get("origin_cover") or data.get("cover")
             if cover_link:
                 if cover_link.startswith("/"):
                     cover_link = "https://www.tikwm.com" + cover_link
-                req_img = urllib.request.Request(cover_link, headers={'User-Agent': BROWSER_UA})
+                req_img = urllib.request.Request(cover_link, headers={"User-Agent": BROWSER_UA})
                 with urllib.request.urlopen(req_img, timeout=8) as img_resp:
                     pil_img = Image.open(io.BytesIO(img_resp.read())).convert("RGB")
                     pil_img.thumbnail((512, 512))
-                    return None, [pil_img]
+                    return None, [pil_img], meta_info
     except Exception:
         pass
-    return None, []
+
+    # 2. バックアップ：TikTok公式oEmbed APIからサムネイルとキャプションを取得
+    try:
+        target_url = url.split("?")[0]
+        if "vt.tiktok.com" in url or "vm.tiktok.com" in url:
+            try:
+                req_head = urllib.request.Request(url, headers={"User-Agent": BROWSER_UA})
+                with urllib.request.urlopen(req_head, timeout=6) as resp:
+                    target_url = resp.geturl().split("?")[0]
+            except Exception:
+                pass
+
+        oembed_url = f"https://www.tiktok.com/oembed?url={urllib.parse.quote(target_url, safe='')}"
+        req_oembed = urllib.request.Request(oembed_url, headers={"User-Agent": BROWSER_UA})
+        with urllib.request.urlopen(req_oembed, timeout=8) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            title = data.get("title", "")
+            author = data.get("author_name", "")
+            if title or author:
+                meta_info = f"TikTok投稿文：「{title}」 / 投稿者：「{author}」"
+
+            thumb_url = data.get("thumbnail_url")
+            if thumb_url:
+                req_img = urllib.request.Request(thumb_url, headers={"User-Agent": BROWSER_UA})
+                with urllib.request.urlopen(req_img, timeout=8) as img_resp:
+                    pil_img = Image.open(io.BytesIO(img_resp.read())).convert("RGB")
+                    pil_img.thumbnail((512, 512))
+                    return None, [pil_img], meta_info
+    except Exception:
+        pass
+
+    return None, [], meta_info
 
 def download_video_from_url(url, temp_dir):
     """X / TikTok / YouTube から軽量MP4（音声付き）を一時保存する"""
@@ -88,6 +161,7 @@ def download_video_from_url(url, temp_dir):
         'noplaylist': True,
         'quiet': True,
         'no_warnings': True,
+        'logger': QuietLogger(),
         'http_headers': {'User-Agent': BROWSER_UA},
         'extractor_args': {
             'youtube': {
@@ -136,6 +210,7 @@ def analyze_video(video_file, video_url, user_context):
     try:
         target_video_path = None
         fallback_frames = []
+        extra_meta_info = ""
 
         with tempfile.TemporaryDirectory() as temp_dir:
             if video_url:
@@ -144,38 +219,51 @@ def analyze_video(video_file, video_url, user_context):
                 except Exception as dl_err:
                     yt_id = extract_youtube_id(video_url)
                     if yt_id:
-                        fallback_frames = fetch_youtube_fallback_frames(yt_id)
+                        fallback_frames, extra_meta_info = fetch_youtube_fallback_data(yt_id)
                     elif "tiktok.com" in video_url.lower():
-                        target_video_path, fallback_frames = fetch_tiktok_fallback(video_url, temp_dir)
+                        target_video_path, fallback_frames, extra_meta_info = fetch_tiktok_fallback(video_url, temp_dir)
 
                     if not target_video_path and not fallback_frames:
+                        if "tiktok.com" in video_url.lower():
+                            return (
+                                "TikTokから動画を取得できませんでした（動画が削除・非公開になっているか、"
+                                "サーバーからのアクセスが制限されています）。\n"
+                                "端末に動画を保存したうえで、下の「動画を直接アップロード」から分析してください。"
+                            )
                         raise dl_err
             else:
                 target_video_path = video_file
 
+            context_parts = []
+            if user_context:
+                context_parts.append(f"ユーザーからの状況説明・補足情報：「{user_context}」")
+            if extra_meta_info:
+                context_parts.append(extra_meta_info)
+
             context_instruction = (
-                f"ユーザーからの状況説明・補足情報：「{user_context}」"
-                if user_context
+                "\n".join(context_parts)
+                if context_parts
                 else "ユーザーからの状況説明・補足情報：なし（メディア内容のみで判断すること）"
             )
 
             prompt = f"""
-            あなたはAI動画鑑識およびファクトチェックの専門家です。提供されたメディアと、ユーザーからの状況説明を照らし合わせて厳格に分析してください。
+            あなたはAI動画鑑識およびファクトチェックの専門家です。提供されたメディアと、補足情報を照らし合わせて厳格に分析してください。
 
-            【{context_instruction}】
+            【補足情報】
+            {context_instruction}
 
             【絶対厳守の判定ルール】
-            1. まず「映像で誰が何をしているか」「音声で誰が何を話しているか」を客観的に事実確認すること。
-            2. 項目13（常識・フェイク判定）は、ユーザーからの状況説明と映像・音声の両方を組み合わせて判断すること：
+            1. まず「映像で誰が何をしているか」「音声・タイトルからどんな内容か」を客観的に事実確認すること。
+            2. 項目13（常識・フェイク判定）は、ユーザーからの状況説明・動画タイトル・映像・音声を組み合わせて判断すること：
                ・ユーザーから「赤ちゃんが流暢に喋っている」「動物が話す」「〇〇の災害映像という投稿」などの状況説明がある場合、制限により画像のみ（音声なし）の分析であっても、その内容が現実の常識・物理法則・生物学に反する（またはフェイクの疑いがある）場合は、項目13を必ず「あり」と判定すること。
                ・逆にユーザーから「日本のドラマのワンシーン」「映画のVFX」などの正当な実写作品の補足がある場合は、演出や特殊効果を理由に項目13を「あり」にしないこと。
-               ・ユーザーからの入力が空欄の場合は、映像・音声そのものから「乳幼児や動物が話す」「あり得ない現象」「有名人の不自然な発言」など常識外・フェイクの要素があれば「あり」と判定すること。
+               ・ユーザーからの入力が空欄の場合は、映像・音声・動画タイトルそのものから「乳幼児や動物が話す」「あり得ない現象」「有名人の不自然な発言」「釣り・フェイクニュース的なタイトル」などの要素があれば「あり」と判定すること。
             3. 上記の常識外の言動やリップシンクが認められる場合、ジョークやアフレコであっても項目4（口の動き）および項目13（常識・フェイク判定）は厳格に「あり」とすること。
 
             余計な前置きや総括は一切不要です。必ず以下の出力形式のみを厳守してください。
 
             【映像と音声の事実】
-            ・（何が映っていて、どんな声・音が流れているかを1〜2行で簡潔に記載）
+            ・（何が映っていて、どんな声・音・タイトル内容かを1〜2行で簡潔に記載）
 
             1. 文字化け：
             2. 表情変化：
@@ -192,7 +280,7 @@ def analyze_video(video_file, video_url, user_context):
             13. 常識・フェイク判定：
 
             【引っかかった理由】
-            ・（「あり」と判定した項目がある場合のみ、何が不自然か・ユーザーの補足と照らし合わせてどこが常識に反するかを簡潔に箇条書きで記載。すべて「なし」の場合は「なし」とだけ記載）
+            ・（「あり」と判定した項目がある場合のみ、何が不自然か・補足情報と照らし合わせてどこが常識に反するかを簡潔に箇条書きで記載。すべて「なし」の場合は「なし」とだけ記載）
             """
 
             if target_video_path:
@@ -200,7 +288,7 @@ def analyze_video(video_file, video_url, user_context):
                 media_part, uploaded_remote_file = prepare_video_content(target_video_path)
                 contents = [media_part, prompt]
             else:
-                mode_label = "【分析モード：画像のみ（制限により音声・動き未取得）】\n\n"
+                mode_label = "【分析モード：画像＋投稿文分析（制限により音声・動き未取得）】\n\n"
                 contents = [prompt] + fallback_frames
 
             max_retries = 2
@@ -236,8 +324,8 @@ with gr.Blocks() as demo:
                 placeholder="例：赤ちゃんが流暢に喋っている / 日本のドラマのワンシーン / 〇〇の災害という投稿"
             )
             url_input = gr.Textbox(
-                label="動画URL (X / TikTok / YouTube)",
-                placeholder="https://x.com/... または https://www.tiktok.com/... または https://youtu.be/..."
+                label="動画URL (X / TikTok / YouTube/Instagramなど...)",
+                placeholder="https://x.com/... または https://www.tiktok.com/... など"
             )
             video_input = gr.Video(label="または動画を直接アップロード")
             submit_btn = gr.Button("分析スタート")

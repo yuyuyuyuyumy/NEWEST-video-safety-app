@@ -54,31 +54,27 @@ def download_file_with_hard_limit(url, dest_path, max_seconds=8, max_bytes=15 * 
                 raise ValueError("File too large")
             f.write(chunk)
 
-def compress_video_by_mode(input_path, temp_dir, is_full_scan):
-    """スキャンモードに応じて圧縮率・秒数・フレームレートを切り替える"""
+def compress_video_by_mode(input_path, temp_dir, is_standard_scan):
+    """スキャンモードに応じて高速カット・圧縮を行う"""
     if not shutil.which("ffmpeg"):
         return input_path
     try:
         file_size = os.path.getsize(input_path)
-        # クイック時は500KB以下、フル時は1.5MB以下なら再圧縮せずそのまま使う
-        threshold = 1.5 * 1024 * 1024 if is_full_scan else 0.5 * 1024 * 1024
-        if file_size <= threshold:
-            return input_path
-
         output_path = os.path.join(temp_dir, "scan_input.mp4")
-        if is_full_scan:
-            # フルスキャン：冒頭20秒・12fps・横幅480px（指や口元の細部まで保持）
-            cmd = [
-                "ffmpeg", "-y", "-i", input_path,
-                "-t", "20",
-                "-r", "12",
-                "-vf", "scale='min(480,iw)':-2",
-                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "28",
-                "-c:a", "aac", "-b:a", "64k",
-                output_path
-            ]
-        else:
-            # クイックスキャン：冒頭6秒・4fps・横幅256px（爆速スキャン）
+
+        if not is_standard_scan:
+            # クイックスキャン：3MB以下ならCPUを使わず0.1秒で冒頭6秒を無劣化カット(-c copy)
+            if file_size <= 3.0 * 1024 * 1024:
+                cmd = [
+                    "ffmpeg", "-y", "-i", input_path,
+                    "-t", "6", "-c", "copy",
+                    output_path
+                ]
+                subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=True)
+                if os.path.exists(output_path) and os.path.getsize(output_path) > 0:
+                    return output_path
+
+            # 3MB超の重い動画だけ軽量再エンコード
             cmd = [
                 "ffmpeg", "-y", "-i", input_path,
                 "-t", "6",
@@ -86,6 +82,19 @@ def compress_video_by_mode(input_path, temp_dir, is_full_scan):
                 "-vf", "scale='min(256,iw)':-2",
                 "-c:v", "libx264", "-preset", "ultrafast", "-crf", "33",
                 "-c:a", "aac", "-b:a", "48k",
+                output_path
+            ]
+        else:
+            # 標準スキャン：1.5MB以下ならそのまま、超える場合のみ冒頭20秒・12fpsで圧縮
+            if file_size <= 1.5 * 1024 * 1024:
+                return input_path
+            cmd = [
+                "ffmpeg", "-y", "-i", input_path,
+                "-t", "20",
+                "-r", "12",
+                "-vf", "scale='min(480,iw)':-2",
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "28",
+                "-c:a", "aac", "-b:a", "64k",
                 output_path
             ]
 
@@ -96,7 +105,7 @@ def compress_video_by_mode(input_path, temp_dir, is_full_scan):
         pass
     return input_path
 
-def fetch_youtube_fallback_data(video_id, is_full_scan):
+def fetch_youtube_fallback_data(video_id, is_standard_scan):
     """年齢制限や限定公開などでYouTube直接解析が弾かれた場合のバックアップ取得"""
     frames = []
     meta_info = ""
@@ -115,7 +124,7 @@ def fetch_youtube_fallback_data(video_id, is_full_scan):
     except Exception:
         pass
 
-    max_frames = 4 if is_full_scan else 2
+    max_frames = 4 if is_standard_scan else 2
     candidates = ["maxresdefault", "hqdefault", "1", "2"]
     for name in candidates:
         if len(frames) >= max_frames:
@@ -134,11 +143,11 @@ def fetch_youtube_fallback_data(video_id, is_full_scan):
 
     return frames, meta_info
 
-def fetch_tiktok_fast(url, temp_dir, is_full_scan):
+def fetch_tiktok_fast(url, temp_dir, is_standard_scan):
     """TikTokから外部APIおよびoEmbed経由で取得する"""
     meta_info = ""
     cover_link = None
-    dl_limit = 9 if is_full_scan else 5
+    dl_limit = 9 if is_standard_scan else 5
 
     try:
         post_data = urllib.parse.urlencode({"url": url, "hd": 0}).encode("utf-8")
@@ -242,9 +251,9 @@ def download_video_from_url(url, temp_dir):
             return os.path.join(temp_dir, files[0])
     return None
 
-def prepare_video_content(video_path, temp_dir, is_full_scan):
-    """スキャンモードに合わせて動画を圧縮しGeminiに渡す形式に変換"""
-    fast_path = compress_video_by_mode(video_path, temp_dir, is_full_scan)
+def prepare_video_content(video_path, temp_dir, is_standard_scan):
+    """スキャンモードに合わせて動画をカット・圧縮しGeminiに渡す形式に変換"""
+    fast_path = compress_video_by_mode(video_path, temp_dir, is_standard_scan)
     file_size = os.path.getsize(fast_path)
     if file_size <= 15 * 1024 * 1024:
         with open(fast_path, "rb") as f:
@@ -318,9 +327,9 @@ def build_prompt(user_context, extra_meta_info):
     ・（「あり」と判定した項目がある場合のみ、AI特有のどの違和感・物理破綻・ディープフェイク要素に引っかかったかを簡潔に箇条書きで記載。すべて「なし」の場合は「なし」とだけ記載）
     """
 
-def build_scan_config(is_full_scan):
-    """スキャンモードに応じて思考予算（Thinking）を切り替える"""
-    budget = 1024 if is_full_scan else 128
+def build_scan_config(is_standard_scan):
+    """クイック時は思考オフ(0)で即答させ、標準時は1024トークンで徹底検証"""
+    budget = 1024 if is_standard_scan else 0
     try:
         return types.GenerateContentConfig(
             thinking_config=types.ThinkingConfig(thinking_budget=budget)
@@ -328,10 +337,10 @@ def build_scan_config(is_full_scan):
     except Exception:
         return None
 
-def call_gemini(contents, is_full_scan):
+def call_gemini(contents, is_standard_scan):
     """モード別設定でgemini-3.5-flashを呼び出す"""
     models_to_try = ['gemini-3.5-flash', 'gemini-3.5-flash-lite']
-    scan_config = build_scan_config(is_full_scan)
+    scan_config = build_scan_config(is_standard_scan)
     last_err = None
 
     for model_name in models_to_try:
@@ -354,23 +363,23 @@ def call_gemini(contents, is_full_scan):
                 break
     raise last_err
 
-def format_final_output(mode_header, result_text, t_start, t_fetched, t_ready, is_full_scan):
+def format_final_output(mode_header, result_text, t_start, t_fetched, t_ready, is_standard_scan):
     """判定結果の最後にスキャン種別と3段階の経過時間を付与する"""
     t_end = time.time()
     dl_sec = round(t_fetched - t_start, 1)
     prep_sec = round(t_ready - t_fetched, 1)
     ai_sec = round(t_end - t_ready, 1)
     total_sec = round(t_end - t_start, 1)
-    scan_label = "ノーマルスキャン" if is_full_scan else "クイックスキャン"
+    scan_label = "標準スキャン" if is_standard_scan else "クイックスキャン"
     time_footer = f"\n\n【処理時間（{scan_label}）】合計 {total_sec}秒（取得 {dl_sec}秒 / 圧縮・準備 {prep_sec}秒 / AI解析 {ai_sec}秒）"
     return mode_header + result_text + time_footer
 
 def analyze_video(video_file, video_url, user_context, scan_mode):
     video_url = (video_url or "").strip()
     user_context = (user_context or "").strip()
-    is_full_scan = "ノーマルスキャン" in (scan_mode or "")
-    scan_tag = "ノーマルスキャン" if is_full_scan else "クイックスキャン"
-    yt_end_offset = "20s" if is_full_scan else "6s"
+    is_standard_scan = "標準スキャン" in (scan_mode or "")
+    scan_tag = "標準スキャン" if is_standard_scan else "クイックスキャン"
+    yt_end_offset = "20s" if is_standard_scan else "6s"
 
     if not video_file and not video_url:
         return "動画をアップロードするか、URLを入力してください。"
@@ -393,13 +402,13 @@ def analyze_video(video_file, video_url, user_context, scan_mode):
                             file_data=types.FileData(file_uri=yt_watch_url, mime_type="video/mp4"),
                             video_metadata=types.VideoMetadata(start_offset="0s", end_offset=yt_end_offset),
                         )
-                        result_text = call_gemini([yt_part, prompt], is_full_scan)
+                        result_text = call_gemini([yt_part, prompt], is_standard_scan)
                     except Exception:
                         yt_part = types.Part.from_uri(
                             file_uri=yt_watch_url,
                             mime_type="video/mp4",
                         )
-                        result_text = call_gemini([yt_part, prompt], is_full_scan)
+                        result_text = call_gemini([yt_part, prompt], is_standard_scan)
 
                     return format_final_output(
                         f"【{scan_tag}｜YouTube動画・音声を直接分析】\n\n",
@@ -407,23 +416,23 @@ def analyze_video(video_file, video_url, user_context, scan_mode):
                         t_start,
                         t_fetched,
                         t_ready,
-                        is_full_scan
+                        is_standard_scan
                     )
                 except Exception:
-                    fallback_frames, extra_meta_info = fetch_youtube_fallback_data(yt_id, is_full_scan)
+                    fallback_frames, extra_meta_info = fetch_youtube_fallback_data(yt_id, is_standard_scan)
                     if not fallback_frames:
                         return "YouTube動画を取得できませんでした（非公開・年齢制限・削除済みの可能性があります）。"
                     t_fetched = time.time()
                     t_ready = t_fetched
                     prompt = build_prompt(user_context, extra_meta_info)
-                    result_text = call_gemini([prompt] + fallback_frames, is_full_scan)
+                    result_text = call_gemini([prompt] + fallback_frames, is_standard_scan)
                     return format_final_output(
                         f"【{scan_tag}｜画像＋タイトル分析（制限動画のため音声未取得）】\n\n",
                         result_text,
                         t_start,
                         t_fetched,
                         t_ready,
-                        is_full_scan
+                        is_standard_scan
                     )
 
         # 2. TikTok / X / 直接アップロード動画の場合
@@ -434,7 +443,7 @@ def analyze_video(video_file, video_url, user_context, scan_mode):
         with tempfile.TemporaryDirectory() as temp_dir:
             if video_url:
                 if "tiktok.com" in video_url.lower():
-                    target_video_path, fallback_frames, extra_meta_info = fetch_tiktok_fast(video_url, temp_dir, is_full_scan)
+                    target_video_path, fallback_frames, extra_meta_info = fetch_tiktok_fast(video_url, temp_dir, is_standard_scan)
                     if not target_video_path and not fallback_frames:
                         return (
                             "TikTokから動画を取得できませんでした（削除・非公開・アクセス制限）。\n"
@@ -449,27 +458,27 @@ def analyze_video(video_file, video_url, user_context, scan_mode):
             prompt = build_prompt(user_context, extra_meta_info)
 
             if target_video_path:
-                media_part, uploaded_remote_file = prepare_video_content(target_video_path, temp_dir, is_full_scan)
+                media_part, uploaded_remote_file = prepare_video_content(target_video_path, temp_dir, is_standard_scan)
                 t_ready = time.time()
-                result_text = call_gemini([media_part, prompt], is_full_scan)
+                result_text = call_gemini([media_part, prompt], is_standard_scan)
                 return format_final_output(
                     f"【{scan_tag}｜動画・音声を直接分析】\n\n",
                     result_text,
                     t_start,
                     t_fetched,
                     t_ready,
-                    is_full_scan
+                    is_standard_scan
                 )
             else:
                 t_ready = t_fetched
-                result_text = call_gemini([prompt] + fallback_frames, is_full_scan)
+                result_text = call_gemini([prompt] + fallback_frames, is_standard_scan)
                 return format_final_output(
                     f"【{scan_tag}｜画像＋投稿文分析（制限により音声・動き未取得）】\n\n",
                     result_text,
                     t_start,
                     t_fetched,
                     t_ready,
-                    is_full_scan
+                    is_standard_scan
                 )
 
     except Exception as e:
@@ -487,10 +496,10 @@ with gr.Blocks() as demo:
         with gr.Column():
             scan_mode_input = gr.Radio(
                 choices=[
-                    "クイックスキャン（高速）",
-                    "ノーマルスキャン（精密）"
+                    "クイックスキャン（高速・冒頭6秒を軽量チェック）",
+                    "標準スキャン（精密・冒頭20秒を高精細に徹底検証）"
                 ],
-                value="クイックスキャン（高速）",
+                value="クイックスキャン（高速・冒頭6秒を軽量チェック）",
                 label="スキャンモード"
             )
             context_input = gr.Textbox(

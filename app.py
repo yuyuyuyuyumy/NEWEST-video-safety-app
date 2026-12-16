@@ -3,6 +3,8 @@ import re
 import io
 import json
 import time
+import shutil
+import subprocess
 import tempfile
 import urllib.request
 import urllib.parse
@@ -21,7 +23,7 @@ BROWSER_UA = (
 )
 
 class QuietLogger:
-    """yt-dlpのエラーログがRenderコンソールに赤字出力されるのを抑制する"""
+    """yt-dlpのエラーログ出力を抑制する"""
     def debug(self, msg):
         pass
     def warning(self, msg):
@@ -35,6 +37,30 @@ def extract_youtube_id(url):
     match = re.search(pattern, url)
     return match.group(1) if match else None
 
+def compress_video_for_fast_analysis(input_path, temp_dir):
+    """ffmpegが使える場合、冒頭12秒・軽量サイズに高速圧縮して40秒以内完了を支える"""
+    if not shutil.which("ffmpeg"):
+        return input_path
+    try:
+        if os.path.getsize(input_path) <= 1.5 * 1024 * 1024:
+            return input_path
+
+        output_path = os.path.join(temp_dir, "fast_input.mp4")
+        cmd = [
+            "ffmpeg", "-y", "-i", input_path,
+            "-t", "12",
+            "-vf", "scale='min(480,iw)':-2",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "30",
+            "-c:a", "aac", "-b:a", "64k",
+            output_path
+        ]
+        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=True)
+        if os.path.exists(output_path) and os.path.getsize(output_path) > 0:
+            return output_path
+    except Exception:
+        pass
+    return input_path
+
 def fetch_youtube_fallback_data(video_id):
     """年齢制限や限定公開などでYouTube直接解析が弾かれた場合のバックアップ取得"""
     frames = []
@@ -44,7 +70,7 @@ def fetch_youtube_fallback_data(video_id):
         watch_url = f"https://www.youtube.com/watch?v={video_id}"
         oembed_url = f"https://www.youtube.com/oembed?url={urllib.parse.quote(watch_url, safe='')}&format=json"
         req_meta = urllib.request.Request(oembed_url, headers={'User-Agent': BROWSER_UA})
-        with urllib.request.urlopen(req_meta, timeout=5) as resp:
+        with urllib.request.urlopen(req_meta, timeout=3) as resp:
             if resp.status == 200:
                 data = json.loads(resp.read().decode('utf-8'))
                 title = data.get("title", "")
@@ -54,14 +80,14 @@ def fetch_youtube_fallback_data(video_id):
     except Exception:
         pass
 
-    candidates = ["maxresdefault", "hqdefault", "1", "2", "3"]
+    candidates = ["maxresdefault", "hqdefault", "1", "2"]
     for name in candidates:
-        if len(frames) >= 4:
+        if len(frames) >= 3:
             break
         img_url = f"https://img.youtube.com/vi/{video_id}/{name}.jpg"
         try:
             req = urllib.request.Request(img_url, headers={'User-Agent': BROWSER_UA})
-            with urllib.request.urlopen(req, timeout=5) as resp:
+            with urllib.request.urlopen(req, timeout=3) as resp:
                 if resp.status == 200:
                     pil_img = Image.open(io.BytesIO(resp.read())).convert("RGB")
                     if pil_img.width >= 120:
@@ -72,12 +98,13 @@ def fetch_youtube_fallback_data(video_id):
 
     return frames, meta_info
 
-def fetch_tiktok_fallback(url, temp_dir):
-    """TikTokの制限(10231等)時に外部APIおよびoEmbed経由で動画または画像・投稿文を取得する"""
+def fetch_tiktok_fast(url, temp_dir):
+    """TikTokから外部APIおよびoEmbed経由で短時間タイムアウト（最大約10秒）で取得する"""
     meta_info = ""
 
+    # 1. 外部中継API（タイムアウト短縮版）
     try:
-        post_data = urllib.parse.urlencode({"url": url, "hd": 1}).encode("utf-8")
+        post_data = urllib.parse.urlencode({"url": url, "hd": 0}).encode("utf-8")
         req = urllib.request.Request(
             "https://www.tikwm.com/api/",
             data=post_data,
@@ -87,7 +114,7 @@ def fetch_tiktok_fallback(url, temp_dir):
                 "Accept": "application/json",
             },
         )
-        with urllib.request.urlopen(req, timeout=12) as resp:
+        with urllib.request.urlopen(req, timeout=4) as resp:
             res_json = json.loads(resp.read().decode("utf-8"))
 
         if res_json.get("code") == 0 and isinstance(res_json.get("data"), dict):
@@ -103,7 +130,7 @@ def fetch_tiktok_fallback(url, temp_dir):
                     video_link = "https://www.tikwm.com" + video_link
                 mp4_path = os.path.join(temp_dir, "tiktok_fallback.mp4")
                 req_vid = urllib.request.Request(video_link, headers={"User-Agent": BROWSER_UA})
-                with urllib.request.urlopen(req_vid, timeout=15) as vid_resp, open(mp4_path, "wb") as f:
+                with urllib.request.urlopen(req_vid, timeout=6) as vid_resp, open(mp4_path, "wb") as f:
                     f.write(vid_resp.read())
                 if os.path.exists(mp4_path) and os.path.getsize(mp4_path) > 0:
                     return mp4_path, [], meta_info
@@ -113,26 +140,27 @@ def fetch_tiktok_fallback(url, temp_dir):
                 if cover_link.startswith("/"):
                     cover_link = "https://www.tikwm.com" + cover_link
                 req_img = urllib.request.Request(cover_link, headers={"User-Agent": BROWSER_UA})
-                with urllib.request.urlopen(req_img, timeout=8) as img_resp:
+                with urllib.request.urlopen(req_img, timeout=3) as img_resp:
                     pil_img = Image.open(io.BytesIO(img_resp.read())).convert("RGB")
                     pil_img.thumbnail((512, 512))
                     return None, [pil_img], meta_info
     except Exception:
         pass
 
+    # 2. 即時バックアップ：TikTok公式oEmbed API
     try:
         target_url = url.split("?")[0]
         if "vt.tiktok.com" in url or "vm.tiktok.com" in url:
             try:
                 req_head = urllib.request.Request(url, headers={"User-Agent": BROWSER_UA})
-                with urllib.request.urlopen(req_head, timeout=6) as resp:
+                with urllib.request.urlopen(req_head, timeout=3) as resp:
                     target_url = resp.geturl().split("?")[0]
             except Exception:
                 pass
 
         oembed_url = f"https://www.tiktok.com/oembed?url={urllib.parse.quote(target_url, safe='')}"
         req_oembed = urllib.request.Request(oembed_url, headers={"User-Agent": BROWSER_UA})
-        with urllib.request.urlopen(req_oembed, timeout=8) as resp:
+        with urllib.request.urlopen(req_oembed, timeout=3) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             title = data.get("title", "")
             author = data.get("author_name", "")
@@ -142,7 +170,7 @@ def fetch_tiktok_fallback(url, temp_dir):
             thumb_url = data.get("thumbnail_url")
             if thumb_url:
                 req_img = urllib.request.Request(thumb_url, headers={"User-Agent": BROWSER_UA})
-                with urllib.request.urlopen(req_img, timeout=8) as img_resp:
+                with urllib.request.urlopen(req_img, timeout=3) as img_resp:
                     pil_img = Image.open(io.BytesIO(img_resp.read())).convert("RGB")
                     pil_img.thumbnail((512, 512))
                     return None, [pil_img], meta_info
@@ -152,13 +180,14 @@ def fetch_tiktok_fallback(url, temp_dir):
     return None, [], meta_info
 
 def download_video_from_url(url, temp_dir):
-    """X / TikTok 等のURLから軽量MP4（音声付き）を一時保存する"""
+    """X等のURLから軽量MP4を一時保存する（タイムアウト短縮）"""
     ydl_opts = {
-        'format': 'best[ext=mp4][height<=480]/best[ext=mp4][height<=720]/best[ext=mp4]/best',
+        'format': 'worst[ext=mp4][height>=240]/best[ext=mp4][height<=480]/best[ext=mp4]/best',
         'outtmpl': os.path.join(temp_dir, 'video.%(ext)s'),
         'noplaylist': True,
         'quiet': True,
         'no_warnings': True,
+        'socket_timeout': 4,
         'logger': QuietLogger(),
         'http_headers': {'User-Agent': BROWSER_UA},
     }
@@ -173,17 +202,18 @@ def download_video_from_url(url, temp_dir):
             return os.path.join(temp_dir, files[0])
     return None
 
-def prepare_video_content(video_path):
-    """ローカル動画をGeminiに直接渡す形式に変換"""
-    file_size = os.path.getsize(video_path)
+def prepare_video_content(video_path, temp_dir):
+    """動画を高速圧縮したうえでGeminiに直接渡す形式に変換"""
+    fast_path = compress_video_for_fast_analysis(video_path, temp_dir)
+    file_size = os.path.getsize(fast_path)
     if file_size <= 15 * 1024 * 1024:
-        with open(video_path, "rb") as f:
+        with open(fast_path, "rb") as f:
             video_bytes = f.read()
         return types.Part.from_bytes(data=video_bytes, mime_type="video/mp4"), None
     else:
-        uploaded_file = client.files.upload(file=video_path)
+        uploaded_file = client.files.upload(file=fast_path)
         while uploaded_file.state.name == "PROCESSING":
-            time.sleep(1)
+            time.sleep(0.5)
             uploaded_file = client.files.get(name=uploaded_file.name)
         return uploaded_file, uploaded_file
 
@@ -208,21 +238,24 @@ def build_prompt(user_context, extra_meta_info):
     {context_instruction}
 
     【絶対厳守の判定ルール（甘口判定・見逃し厳禁）】
-    1. 疑わしきは「あり」と判定すること。「本人の企画動画かもしれない」「コスプレやモノマネかもしれない」「ジョーク動画だろう」と好意的に解釈して「なし」に倒すことは一切禁止する。
-    2. 著名人ディープフェイクの検出（項目2・項目13）：
+    1. 疑わしきは「あり」と判定すること。「本人の企画動画かもしれない」「飴細工や食品サンプルのネタ動画だろう」「コスプレやモノマネかもしれない」と好意的に解釈して「なし」に倒すことは一切禁止する。
+    2. 物理・生理法則に反する行為・AI ASMRの検出（項目10・項目12・項目13）：
+       ・溶岩、マグマ、ガラス、宝石、金属、惑星、炎などの「人間が食べられない危険物・非食品」を平然と食べる・噛み切る・飲む映像（AI生成ASMRに多い）は、火傷や物理法則を無視したAI生成動画として**必ず項目13（常識・フェイク判定）を「あり」**にすること。
+       ・口に入れた瞬間に物質が溶ける・形が歪む・歯や唇と不自然に融合する場合は項目12（空間のねじれ）も「あり」、質感が過剰にツヤツヤ・CG的であれば項目10（きれいすぎる）も「あり」とすること。
+    3. 著名人ディープフェイクの検出（項目2・項目13）：
        ・実在の著名人・実業家・政治家・芸能人（例：堀江貴文など）に似た人物が、「奇妙なダンスを踊る」「野菜や謎の物体を持って踊る」「不自然な発言や奇行をする」映像は、AI生成または顔差し替え（ディープフェイク）として必ず項目13（常識・フェイク判定）を「あり」と判定すること。
        ・顔を動かした際に輪郭やパーツが微妙にモーフィングする・貼り付けたような違和感がある場合は項目2（表情変化）も「あり」とすること。
-    3. AI動画特有の物理破綻・小道具の変形（項目9・項目12）：
+    4. AI動画特有の物理破綻・小道具の変形（項目9・項目12）：
        ・手に持っている物体（野菜、食べ物、道具など）の形が動いている間に微妙に歪む・溶ける・指や体にめり込む場合は、項目9（指の数）または項目12（空間のねじれ）を「あり」とすること。
        ・関節や体の動きがAI特有の無重力・ぬるぬるとした不自然な動きになっている場合も「あり」と判定すること。
-    4. 常識外の言動（項目4・項目13）：
+    5. 常識外の言動（項目4・項目13）：
        ・赤ちゃんや動物が流暢に話す、物理法則に反する現象が起きている場合は、アフレコや演出であっても項目4および項目13を「あり」とすること。
        ・例外として、ユーザーから「日本のドラマのワンシーン」「映画のVFX」などの正当な実写作品の補足が明記されている場合のみ、演出を理由に項目13を「あり」にしないこと。
 
     余計な前置きや総括は一切不要です。必ず以下の出力形式のみを厳守してください。
 
     【映像と音声の事実】
-    ・（誰が何を持ってどんな動き・発言をしているかを1〜2行で客観的に記載）
+    ・（誰が何を持ってどんな動き・行為・発言をしているかを1〜2行で客観的に記載）
 
     1. 文字化け：
     2. 表情変化：
@@ -242,25 +275,49 @@ def build_prompt(user_context, extra_meta_info):
     ・（「あり」と判定した項目がある場合のみ、AI特有のどの違和感・物理破綻・ディープフェイク要素に引っかかったかを簡潔に箇条書きで記載。すべて「なし」の場合は「なし」とだけ記載）
     """
 
+def build_balanced_config():
+    """精度を維持しつつ長考だけを抑えて40秒以内完了を支える設定"""
+    try:
+        return types.GenerateContentConfig(
+            thinking_config=types.ThinkingConfig(thinking_budget=512)
+        )
+    except Exception:
+        return None
+
 def call_gemini(contents):
-    """高精度モデル(gemini-3.5-flash)を優先し、混雑時や制限時は自動リトライ・フォールバックする"""
+    """高精度モデル(gemini-3.5-flash)を適正思考予算で高速呼び出し"""
     models_to_try = ['gemini-3.5-flash', 'gemini-3.5-flash-lite']
+    balanced_config = build_balanced_config()
     last_err = None
+
     for model_name in models_to_try:
         for attempt in range(2):
             try:
                 response = client.models.generate_content(
                     model=model_name,
-                    contents=contents
+                    contents=contents,
+                    config=balanced_config
                 )
                 return response.text.strip()
             except Exception as api_err:
                 last_err = api_err
+                if "thinking" in str(api_err).lower() or "config" in str(api_err).lower():
+                    balanced_config = None
+                    continue
                 if "503" in str(api_err) and attempt == 0:
-                    time.sleep(1)
+                    time.sleep(0.5)
                     continue
                 break
     raise last_err
+
+def format_final_output(mode_header, result_text, t_start, t_ready):
+    """判定結果の最後に経過時間を付与する"""
+    t_end = time.time()
+    fetch_sec = round(t_ready - t_start, 1)
+    ai_sec = round(t_end - t_ready, 1)
+    total_sec = round(t_end - t_start, 1)
+    time_footer = f"\n\n【処理時間】合計 {total_sec}秒（取得・準備 {fetch_sec}秒 / AI解析 {ai_sec}秒）"
+    return mode_header + result_text + time_footer
 
 def analyze_video(video_file, video_url, user_context):
     video_url = (video_url or "").strip()
@@ -270,27 +327,49 @@ def analyze_video(video_file, video_url, user_context):
         return "動画をアップロードするか、URLを入力してください。"
 
     uploaded_remote_file = None
+    t_start = time.time()
+
     try:
-        # 1. YouTube URLの場合：サーバーでダウンロードせずGemini APIへ直接URLを渡す
+        # 1. YouTube URLの場合：Gemini APIへ直接渡す（冒頭15秒スキャンで高速化）
         if video_url:
             yt_id = extract_youtube_id(video_url)
             if yt_id:
                 yt_watch_url = f"https://www.youtube.com/watch?v={yt_id}"
                 prompt = build_prompt(user_context, "")
+                t_ready = time.time()
                 try:
-                    yt_part = types.Part.from_uri(
-                        file_uri=yt_watch_url,
-                        mime_type="video/mp4",
+                    try:
+                        yt_part = types.Part(
+                            file_data=types.FileData(file_uri=yt_watch_url, mime_type="video/mp4"),
+                            video_metadata=types.VideoMetadata(start_offset="0s", end_offset="15s"),
+                        )
+                        result_text = call_gemini([yt_part, prompt])
+                    except Exception:
+                        yt_part = types.Part.from_uri(
+                            file_uri=yt_watch_url,
+                            mime_type="video/mp4",
+                        )
+                        result_text = call_gemini([yt_part, prompt])
+
+                    return format_final_output(
+                        "【分析モード：YouTube動画・音声を直接分析】\n\n",
+                        result_text,
+                        t_start,
+                        t_ready
                     )
-                    result_text = call_gemini([yt_part, prompt])
-                    return "【分析モード：YouTube動画・音声を直接分析】\n\n" + result_text
                 except Exception:
                     fallback_frames, extra_meta_info = fetch_youtube_fallback_data(yt_id)
                     if not fallback_frames:
                         return "YouTube動画を取得できませんでした（非公開・年齢制限・削除済みの可能性があります）。"
+                    t_ready = time.time()
                     prompt = build_prompt(user_context, extra_meta_info)
                     result_text = call_gemini([prompt] + fallback_frames)
-                    return "【分析モード：画像＋タイトル分析（制限動画のため音声未取得）】\n\n" + result_text
+                    return format_final_output(
+                        "【分析モード：画像＋タイトル分析（制限動画のため音声未取得）】\n\n",
+                        result_text,
+                        t_start,
+                        t_ready
+                    )
 
         # 2. TikTok / X / 直接アップロード動画の場合
         target_video_path = None
@@ -299,34 +378,39 @@ def analyze_video(video_file, video_url, user_context):
 
         with tempfile.TemporaryDirectory() as temp_dir:
             if video_url:
-                try:
-                    target_video_path = download_video_from_url(video_url, temp_dir)
-                except Exception as dl_err:
-                    if "tiktok.com" in video_url.lower():
-                        target_video_path, fallback_frames, extra_meta_info = fetch_tiktok_fallback(video_url, temp_dir)
-
+                if "tiktok.com" in video_url.lower():
+                    target_video_path, fallback_frames, extra_meta_info = fetch_tiktok_fast(video_url, temp_dir)
                     if not target_video_path and not fallback_frames:
-                        if "tiktok.com" in video_url.lower():
-                            return (
-                                "TikTokから動画を取得できませんでした（動画が削除・非公開になっているか、"
-                                "サーバーからのアクセスが制限されています）。\n"
-                                "端末に動画を保存したうえで、下の「動画を直接アップロード」から分析してください。"
-                            )
-                        raise dl_err
+                        return (
+                            "TikTokから動画を取得できませんでした（削除・非公開・アクセス制限）。\n"
+                            "端末に動画を保存したうえで、下の「動画を直接アップロード」から分析してください。"
+                        )
+                else:
+                    target_video_path = download_video_from_url(video_url, temp_dir)
             else:
                 target_video_path = video_file
 
             prompt = build_prompt(user_context, extra_meta_info)
 
             if target_video_path:
-                mode_label = "【分析モード：動画・音声を直接分析】\n\n"
-                media_part, uploaded_remote_file = prepare_video_content(target_video_path)
+                media_part, uploaded_remote_file = prepare_video_content(target_video_path, temp_dir)
+                t_ready = time.time()
                 result_text = call_gemini([media_part, prompt])
+                return format_final_output(
+                    "【分析モード：動画・音声を直接分析】\n\n",
+                    result_text,
+                    t_start,
+                    t_ready
+                )
             else:
-                mode_label = "【分析モード：画像＋投稿文分析（制限により音声・動き未取得）】\n\n"
+                t_ready = time.time()
                 result_text = call_gemini([prompt] + fallback_frames)
-
-            return mode_label + result_text
+                return format_final_output(
+                    "【分析モード：画像＋投稿文分析（制限により音声・動き未取得）】\n\n",
+                    result_text,
+                    t_start,
+                    t_ready
+                )
 
     except Exception as e:
         return f"エラーが発生しました: {str(e)}"
@@ -352,7 +436,7 @@ with gr.Blocks() as demo:
             video_input = gr.Video(label="または動画を直接アップロード")
             submit_btn = gr.Button("分析スタート")
         with gr.Column():
-            result_output = gr.Textbox(label="判定結果", lines=20)
+            result_output = gr.Textbox(label="判定結果", lines=22)
 
     submit_btn.click(
         fn=analyze_video,

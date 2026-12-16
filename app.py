@@ -1,9 +1,11 @@
 import os
 import re
 import io
+import json
 import time
 import tempfile
 import urllib.request
+import urllib.parse
 import cv2
 import gradio as gr
 import yt_dlp
@@ -22,7 +24,6 @@ def extract_youtube_id(url):
 def fetch_youtube_fallback_frames(video_id):
     """YouTubeのボット制限時に、動画内シーンのフレーム画像を直接取得する"""
     frames = []
-    # 高画質フレームと、動画の序盤・中盤・終盤(1, 2, 3)のシーン画像を取得
     candidates = ["maxresdefault", "hqdefault", "1", "2", "3"]
     for name in candidates:
         if len(frames) >= 4:
@@ -34,12 +35,36 @@ def fetch_youtube_fallback_frames(video_id):
                 if resp.status == 200:
                     data = resp.read()
                     pil_img = Image.open(io.BytesIO(data)).convert("RGB")
-                    # 無効なダミー画像(120x90未満など)を除外
                     if pil_img.width >= 120:
                         pil_img.thumbnail((512, 512))
                         frames.append(pil_img)
         except Exception:
             continue
+    return frames
+
+def fetch_tiktok_fallback_frames(url):
+    """TikTokの連続アクセス制限(10231等)時に、oEmbedから画像を直接取得する"""
+    frames = []
+    try:
+        # vt.tiktok.com などの短縮URLを正規URLに展開
+        req_url = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
+        with urllib.request.urlopen(req_url, timeout=5) as resp:
+            resolved_url = resp.geturl()
+
+        oembed_url = f"https://www.tiktok.com/oembed?url={urllib.parse.quote(resolved_url, safe='')}"
+        req_oembed = urllib.request.Request(oembed_url, headers={'User-Agent': 'Mozilla/5.0'})
+        with urllib.request.urlopen(req_oembed, timeout=5) as resp:
+            if resp.status == 200:
+                data = json.loads(resp.read().decode('utf-8'))
+                thumb_url = data.get("thumbnail_url")
+                if thumb_url:
+                    req_img = urllib.request.Request(thumb_url, headers={'User-Agent': 'Mozilla/5.0'})
+                    with urllib.request.urlopen(req_img, timeout=5) as img_resp:
+                        pil_img = Image.open(io.BytesIO(img_resp.read())).convert("RGB")
+                        pil_img.thumbnail((512, 512))
+                        frames.append(pil_img)
+    except Exception:
+        pass
     return frames
 
 def download_video_from_url(url, temp_dir):
@@ -50,6 +75,9 @@ def download_video_from_url(url, temp_dir):
         'noplaylist': True,
         'quiet': True,
         'no_warnings': True,
+        'http_headers': {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+        },
         'extractor_args': {
             'youtube': {
                 'player_client': ['ios', 'android', 'tv_embedded']
@@ -119,10 +147,13 @@ def analyze_video(video_file, video_url):
                     if downloaded_path:
                         frames = extract_frames(downloaded_path)
                 except Exception as dl_err:
-                    # YouTubeのボット判定などで弾かれた場合、シーン画像取得へ自動切り替え
+                    # 制限で弾かれた場合、YouTube / TikTok それぞれの画像取得へ自動切り替え
                     yt_id = extract_youtube_id(video_url)
                     if yt_id:
                         frames = fetch_youtube_fallback_frames(yt_id)
+                    elif "tiktok.com" in video_url.lower():
+                        frames = fetch_tiktok_fallback_frames(video_url)
+
                     if not frames:
                         raise dl_err
         else:
@@ -132,7 +163,7 @@ def analyze_video(video_file, video_url):
             return "動画から画像を抽出できませんでした。"
 
         prompt = """
-        あなたはAI動画鑑識の専門家です。提供された複数のフレーム画像を比較・分析し、以下の12項目について生成AIやディープフェイク特有の異変がある場合は「あり」、ない場合は「なし」と判定してください。
+        あなたはAI動画鑑識の専門家です。提供されたフレーム画像を分析し、以下の12項目について生成AIやディープフェイク特有の異変がある場合は「あり」、ない場合は「なし」と判定してください。
 
         【判定基準】
         ・単なる映画やドラマの色調補正・照明演出・カメラのボケ味は「なし」とする。

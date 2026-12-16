@@ -1,6 +1,9 @@
 import os
+import re
+import io
 import time
 import tempfile
+import urllib.request
 import cv2
 import gradio as gr
 import yt_dlp
@@ -10,6 +13,35 @@ from PIL import Image
 # 1. Gemini APIクライアントの初期化
 client = genai.Client()
 
+def extract_youtube_id(url):
+    """YouTubeの各種URLから11桁の動画IDを抽出する"""
+    pattern = r'(?:v=|\/shorts\/|youtu\.be\/|\/embed\/|\/v\/)([0-9A-Za-z_-]{11})'
+    match = re.search(pattern, url)
+    return match.group(1) if match else None
+
+def fetch_youtube_fallback_frames(video_id):
+    """YouTubeのボット制限時に、動画内シーンのフレーム画像を直接取得する"""
+    frames = []
+    # 高画質フレームと、動画の序盤・中盤・終盤(1, 2, 3)のシーン画像を取得
+    candidates = ["maxresdefault", "hqdefault", "1", "2", "3"]
+    for name in candidates:
+        if len(frames) >= 4:
+            break
+        img_url = f"https://img.youtube.com/vi/{video_id}/{name}.jpg"
+        try:
+            req = urllib.request.Request(img_url, headers={'User-Agent': 'Mozilla/5.0'})
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                if resp.status == 200:
+                    data = resp.read()
+                    pil_img = Image.open(io.BytesIO(data)).convert("RGB")
+                    # 無効なダミー画像(120x90未満など)を除外
+                    if pil_img.width >= 120:
+                        pil_img.thumbnail((512, 512))
+                        frames.append(pil_img)
+        except Exception:
+            continue
+    return frames
+
 def download_video_from_url(url, temp_dir):
     """X / TikTok / YouTube のURLから動画を軽量MP4で一時保存する"""
     ydl_opts = {
@@ -18,7 +50,18 @@ def download_video_from_url(url, temp_dir):
         'noplaylist': True,
         'quiet': True,
         'no_warnings': True,
+        'extractor_args': {
+            'youtube': {
+                'player_client': ['ios', 'android', 'tv_embedded']
+            }
+        },
     }
+
+    for cookie_path in ['/etc/secrets/cookies.txt', 'cookies.txt']:
+        if os.path.exists(cookie_path):
+            ydl_opts['cookiefile'] = cookie_path
+            break
+
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(url, download=True)
         filepath = ydl.prepare_filename(info)
@@ -30,7 +73,7 @@ def download_video_from_url(url, temp_dir):
     return None
 
 def extract_frames(video_path):
-    """表情・口・背景の動きを比較する近接2枚(25%, 30%)と後半(70%)の計3枚を抽出"""
+    """動画ファイルから近接2枚(25%, 30%)と後半(70%)の計3枚を抽出"""
     cap = cv2.VideoCapture(video_path)
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     frames = []
@@ -47,7 +90,6 @@ def extract_frames(video_path):
                 pil_img.thumbnail((512, 512))
                 frames.append(pil_img)
     else:
-        # SNS動画などで総フレーム数が取得できない場合のフォールバック
         count = 0
         while len(frames) < 3 and count < 90:
             ret, frame = cap.read()
@@ -72,10 +114,17 @@ def analyze_video(video_file, video_url):
         frames = []
         if video_url:
             with tempfile.TemporaryDirectory() as temp_dir:
-                downloaded_path = download_video_from_url(video_url, temp_dir)
-                if not downloaded_path:
-                    return "URLから動画を取得できませんでした。"
-                frames = extract_frames(downloaded_path)
+                try:
+                    downloaded_path = download_video_from_url(video_url, temp_dir)
+                    if downloaded_path:
+                        frames = extract_frames(downloaded_path)
+                except Exception as dl_err:
+                    # YouTubeのボット判定などで弾かれた場合、シーン画像取得へ自動切り替え
+                    yt_id = extract_youtube_id(video_url)
+                    if yt_id:
+                        frames = fetch_youtube_fallback_frames(yt_id)
+                    if not frames:
+                        raise dl_err
         else:
             frames = extract_frames(video_file)
 
@@ -83,7 +132,7 @@ def analyze_video(video_file, video_url):
             return "動画から画像を抽出できませんでした。"
 
         prompt = """
-        あなたはAI動画鑑識の専門家です。提供された3枚のフレーム画像（1枚目と2枚目は連続した時間帯、3枚目は後半）を比較・分析し、以下の12項目について生成AIやディープフェイク特有の異変がある場合は「あり」、ない場合は「なし」と判定してください。
+        あなたはAI動画鑑識の専門家です。提供された複数のフレーム画像を比較・分析し、以下の12項目について生成AIやディープフェイク特有の異変がある場合は「あり」、ない場合は「なし」と判定してください。
 
         【判定基準】
         ・単なる映画やドラマの色調補正・照明演出・カメラのボケ味は「なし」とする。

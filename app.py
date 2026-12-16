@@ -37,6 +37,22 @@ def extract_youtube_id(url):
     match = re.search(pattern, url)
     return match.group(1) if match else None
 
+def is_valid_video_file(file_path):
+    """HTMLエラーページや破損ファイルではなく有効な動画ファイルか検証する"""
+    if not file_path or not os.path.exists(file_path):
+        return False
+    if os.path.getsize(file_path) < 1024:
+        return False
+    try:
+        with open(file_path, "rb") as f:
+            header = f.read(64)
+        lower_header = header.lower()
+        if b"<html" in lower_header or b"<!doctype" in lower_header or header.startswith(b"{"):
+            return False
+        return True
+    except Exception:
+        return False
+
 def download_file_with_hard_limit(url, dest_path, max_seconds=8, max_bytes=15 * 1024 * 1024):
     """低速回線での長時間待ちを防ぐため、絶対時間とサイズ上限で強制打ち切りする"""
     t0 = time.time()
@@ -55,51 +71,38 @@ def download_file_with_hard_limit(url, dest_path, max_seconds=8, max_bytes=15 * 
             f.write(chunk)
 
 def compress_video_by_mode(input_path, temp_dir, is_standard_scan):
-    """スキャンモードに応じて高速カット・圧縮を行う"""
+    """10bitカラーや特殊コーデックによる400エラーを防ぐため、確実にGemini互換MP4へ整形する"""
     if not shutil.which("ffmpeg"):
         return input_path
     try:
-        file_size = os.path.getsize(input_path)
         output_path = os.path.join(temp_dir, "scan_input.mp4")
-
-        if not is_standard_scan:
-            # クイックスキャン：3MB以下ならCPUを使わず0.1秒で冒頭6秒を無劣化カット(-c copy)
-            if file_size <= 3.0 * 1024 * 1024:
-                cmd = [
-                    "ffmpeg", "-y", "-i", input_path,
-                    "-t", "6", "-c", "copy",
-                    output_path
-                ]
-                subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=True)
-                if os.path.exists(output_path) and os.path.getsize(output_path) > 0:
-                    return output_path
-
-            # 3MB超の重い動画だけ軽量再エンコード
-            cmd = [
-                "ffmpeg", "-y", "-i", input_path,
-                "-t", "6",
-                "-r", "4",
-                "-vf", "scale='min(256,iw)':-2",
-                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "33",
-                "-c:a", "aac", "-b:a", "48k",
-                output_path
-            ]
-        else:
-            # 標準スキャン：1.5MB以下ならそのまま、超える場合のみ冒頭20秒・12fpsで圧縮
-            if file_size <= 1.5 * 1024 * 1024:
-                return input_path
+        if is_standard_scan:
+            # 標準スキャン：冒頭20秒・12fps・横幅480px・8bit標準形式
             cmd = [
                 "ffmpeg", "-y", "-i", input_path,
                 "-t", "20",
                 "-r", "12",
                 "-vf", "scale='min(480,iw)':-2",
-                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "28",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "ultrafast", "-crf", "28",
                 "-c:a", "aac", "-b:a", "64k",
+                "-movflags", "+faststart",
+                output_path
+            ]
+        else:
+            # クイックスキャン：冒頭6秒・4fps・横幅256px・8bit標準形式
+            cmd = [
+                "ffmpeg", "-y", "-i", input_path,
+                "-t", "6",
+                "-r", "4",
+                "-vf", "scale='min(256,iw)':-2",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "ultrafast", "-crf", "32",
+                "-c:a", "aac", "-b:a", "48k",
+                "-movflags", "+faststart",
                 output_path
             ]
 
         subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=True)
-        if os.path.exists(output_path) and os.path.getsize(output_path) > 0:
+        if is_valid_video_file(output_path):
             return output_path
     except Exception:
         pass
@@ -148,6 +151,7 @@ def fetch_tiktok_fast(url, temp_dir, is_standard_scan):
     meta_info = ""
     cover_link = None
     dl_limit = 9 if is_standard_scan else 5
+    fallback_images = []
 
     try:
         post_data = urllib.parse.urlencode({"url": url, "hd": 0}).encode("utf-8")
@@ -174,6 +178,16 @@ def fetch_tiktok_fast(url, temp_dir, is_standard_scan):
             if cover_link and cover_link.startswith("/"):
                 cover_link = "https://www.tikwm.com" + cover_link
 
+            if cover_link:
+                try:
+                    req_img = urllib.request.Request(cover_link, headers={"User-Agent": BROWSER_UA})
+                    with urllib.request.urlopen(req_img, timeout=3) as img_resp:
+                        pil_img = Image.open(io.BytesIO(img_resp.read())).convert("RGB")
+                        pil_img.thumbnail((512, 512))
+                        fallback_images = [pil_img]
+                except Exception:
+                    pass
+
             video_link = data.get("play") or data.get("wmplay")
             if video_link:
                 if video_link.startswith("/"):
@@ -181,18 +195,14 @@ def fetch_tiktok_fast(url, temp_dir, is_standard_scan):
                 mp4_path = os.path.join(temp_dir, "tiktok_fallback.mp4")
                 try:
                     download_file_with_hard_limit(video_link, mp4_path, max_seconds=dl_limit)
-                    if os.path.exists(mp4_path) and os.path.getsize(mp4_path) > 0:
-                        return mp4_path, [], meta_info
+                    if is_valid_video_file(mp4_path):
+                        return mp4_path, fallback_images, meta_info
                 except Exception:
                     if os.path.exists(mp4_path):
                         os.remove(mp4_path)
 
-            if cover_link:
-                req_img = urllib.request.Request(cover_link, headers={"User-Agent": BROWSER_UA})
-                with urllib.request.urlopen(req_img, timeout=3) as img_resp:
-                    pil_img = Image.open(io.BytesIO(img_resp.read())).convert("RGB")
-                    pil_img.thumbnail((512, 512))
-                    return None, [pil_img], meta_info
+            if fallback_images:
+                return None, fallback_images, meta_info
     except Exception:
         pass
 
@@ -244,29 +254,36 @@ def download_video_from_url(url, temp_dir):
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(url, download=True)
         filepath = ydl.prepare_filename(info)
-        if os.path.exists(filepath):
+        if is_valid_video_file(filepath):
             return filepath
         files = os.listdir(temp_dir)
         if files:
-            return os.path.join(temp_dir, files[0])
+            candidate = os.path.join(temp_dir, files[0])
+            if is_valid_video_file(candidate):
+                return candidate
     return None
 
 def prepare_video_content(video_path, temp_dir, is_standard_scan):
-    """スキャンモードに合わせて動画をカット・圧縮しGeminiに渡す形式に変換"""
+    """スキャンモードに合わせて動画をカット・整形しGeminiに渡す形式に変換"""
     fast_path = compress_video_by_mode(video_path, temp_dir, is_standard_scan)
+    if not is_valid_video_file(fast_path):
+        raise ValueError("動画ファイルの形式が不正または破損しています。")
+
     file_size = os.path.getsize(fast_path)
     if file_size <= 15 * 1024 * 1024:
         with open(fast_path, "rb") as f:
             video_bytes = f.read()
         return types.Part.from_bytes(data=video_bytes, mime_type="video/mp4"), None
     else:
-        uploaded_file = client.files.upload(file=fast_path)
+        uploaded_file = client.files.upload(file=fast_path, config={"mime_type": "video/mp4"})
         wait_start = time.time()
         while uploaded_file.state.name == "PROCESSING":
             if time.time() - wait_start > 15:
                 raise TimeoutError("動画サイズが大きすぎて処理に時間がかかっています。短い動画をお試しください。")
             time.sleep(0.5)
             uploaded_file = client.files.get(name=uploaded_file.name)
+        if uploaded_file.state.name == "FAILED":
+            raise ValueError("サーバー側での動画デコードに失敗しました。")
         return uploaded_file, uploaded_file
 
 def build_prompt(user_context, extra_meta_info):
@@ -292,7 +309,7 @@ def build_prompt(user_context, extra_meta_info):
     【絶対厳守の判定ルール（甘口判定・見逃し厳禁）】
     1. 疑わしきは「あり」と判定すること。「本人の企画動画かもしれない」「飴細工や食品サンプルのネタ動画だろう」「コスプレやモノマネかもしれない」と好意的に解釈して「なし」に倒すことは一切禁止する。
     2. 物理・生理法則に反する行為・AI ASMRの検出（項目10・項目12・項目13）：
-       ・溶岩、マグマ、ガラス、宝石、金属、惑星、炎などの「人間が食べられない危険物・非食品」を平然と食べる・噛み切る・飲む映像（AI生成ASMRに多い）は、火傷や物理法則を無視したAI生成動画として**必ず項目13（常識・フェイク判定）を「あり」**にすること。
+       ・溶岩、マグマ、ガラス、宝石、金属、惑星、炎などの「人間が食べられない危険物・非食品」を平然と食べる・噛み切る・飲む映像（AI生成ASMRに多い）は、火傷や物理法則を無視したAI生成動画として必ず項目13（常識・フェイク判定）を「あり」にすること。
        ・口に入れた瞬間に物質が溶ける・形が歪む・歯や唇と不自然に融合する場合は項目12（空間のねじれ）も「あり」、質感が過剰にツヤツヤ・CG的であれば項目10（きれいすぎる）も「あり」とすること。
     3. 著名人ディープフェイクの検出（項目2・項目13）：
        ・実在の著名人・実業家・政治家・芸能人（例：堀江貴文など）に似た人物が、「奇妙なダンスを踊る」「野菜や謎の物体を持って踊る」「不自然な発言や奇行をする」映像は、AI生成または顔差し替え（ディープフェイク）として必ず項目13（常識・フェイク判定）を「あり」と判定すること。
@@ -328,8 +345,8 @@ def build_prompt(user_context, extra_meta_info):
     """
 
 def build_scan_config(is_standard_scan):
-    """クイック時は思考オフ(0)で即答させ、標準時は1024トークンで徹底検証"""
-    budget = 1024 if is_standard_scan else 0
+    """400エラーになる0指定を避け、クイック時は最小限の128、標準時は1024を設定"""
+    budget = 1024 if is_standard_scan else 128
     try:
         return types.GenerateContentConfig(
             thinking_config=types.ThinkingConfig(thinking_budget=budget)
@@ -338,7 +355,7 @@ def build_scan_config(is_standard_scan):
         return None
 
 def call_gemini(contents, is_standard_scan):
-    """モード別設定でgemini-3.5-flashを呼び出す"""
+    """400エラー時のconfig解除リトライ付きでgemini-3.5-flashを呼び出す"""
     models_to_try = ['gemini-3.5-flash', 'gemini-3.5-flash-lite']
     scan_config = build_scan_config(is_standard_scan)
     last_err = None
@@ -354,10 +371,11 @@ def call_gemini(contents, is_standard_scan):
                 return response.text.strip()
             except Exception as api_err:
                 last_err = api_err
-                if "thinking" in str(api_err).lower() or "config" in str(api_err).lower():
+                err_str = str(api_err)
+                if scan_config is not None and ("400" in err_str or "INVALID_ARGUMENT" in err_str):
                     scan_config = None
                     continue
-                if "503" in str(api_err) and attempt == 0:
+                if "503" in err_str and attempt == 0:
                     time.sleep(0.5)
                     continue
                 break
@@ -458,17 +476,32 @@ def analyze_video(video_file, video_url, user_context, scan_mode):
             prompt = build_prompt(user_context, extra_meta_info)
 
             if target_video_path:
-                media_part, uploaded_remote_file = prepare_video_content(target_video_path, temp_dir, is_standard_scan)
-                t_ready = time.time()
-                result_text = call_gemini([media_part, prompt], is_standard_scan)
-                return format_final_output(
-                    f"【{scan_tag}｜動画・音声を直接分析】\n\n",
-                    result_text,
-                    t_start,
-                    t_fetched,
-                    t_ready,
-                    is_standard_scan
-                )
+                try:
+                    media_part, uploaded_remote_file = prepare_video_content(target_video_path, temp_dir, is_standard_scan)
+                    t_ready = time.time()
+                    result_text = call_gemini([media_part, prompt], is_standard_scan)
+                    return format_final_output(
+                        f"【{scan_tag}｜動画・音声を直接分析】\n\n",
+                        result_text,
+                        t_start,
+                        t_fetched,
+                        t_ready,
+                        is_standard_scan
+                    )
+                except Exception as vid_err:
+                    # 動画のコーデック破損等で400が出た場合、カバー画像があれば自動で画像分析へ逃がす
+                    if fallback_frames:
+                        t_ready = time.time()
+                        result_text = call_gemini([prompt] + fallback_frames, is_standard_scan)
+                        return format_final_output(
+                            f"【{scan_tag}｜画像＋投稿文分析（動画データ破損のため静止画で代替）】\n\n",
+                            result_text,
+                            t_start,
+                            t_fetched,
+                            t_ready,
+                            is_standard_scan
+                        )
+                    raise vid_err
             else:
                 t_ready = t_fetched
                 result_text = call_gemini([prompt] + fallback_frames, is_standard_scan)

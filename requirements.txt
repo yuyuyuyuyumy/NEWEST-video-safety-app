@@ -4,3 +4,4 @@ opencv-python
 numpy
 Pillow
 yt-dlp
+c2pa-python>=0.38.0,<0.40.0
